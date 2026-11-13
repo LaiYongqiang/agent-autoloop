@@ -10,8 +10,6 @@ import { createHmac, timingSafeEqual } from "node:crypto";
 
 type Input = { headers: Record<string, string | string[] | undefined>; body: string; secret: string };
 
-const CI_EVENTS = new Set(["check_run", "check_suite", "status", "workflow_run"]);
-
 export default function github({ headers, body, secret }: Input) {
   const sign = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
   const given = String(headers["x-hub-signature-256"] ?? "");
