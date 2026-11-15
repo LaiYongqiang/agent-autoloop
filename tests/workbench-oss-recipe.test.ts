@@ -3,8 +3,18 @@
 // parallel: 1, or resume: true; untrusted event detail overriding agent, cwd, or access; workbench.ask or github
 // webhook events failing to route to a read-only triage flow.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  mkdirSync,
+  copyFileSync,
+  existsSync,
+  chmodSync,
+  symlinkSync,
+} from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -145,3 +155,210 @@ test("the launcher refuses to overwrite an existing rules file without explicit 
     rmSync(workspace, { recursive: true, force: true });
   }
 });
+
+// The fake `up` keeps process supervision local; init/key/check delegate to the real CLI.
+function launcherFixture() {
+  const root = mkdtempSync(join(tmpdir(), "workbench-launcher-"));
+  const source = fileURLToPath(new URL("..", import.meta.url));
+  const recipe = join(root, "examples", "workbench-oss-dev");
+  mkdirSync(recipe, { recursive: true });
+  mkdirSync(join(root, "bin"));
+  mkdirSync(join(root, "path"));
+  mkdirSync(join(root, "workspace"));
+  mkdirSync(join(root, "workbench"));
+  for (const name of ["start-local-loop.sh", "rules.json", "local-loop.mjs"]) {
+    const from = join(source, "examples", "workbench-oss-dev", name);
+    if (existsSync(from)) copyFileSync(from, join(recipe, name));
+  }
+  writeFileSync(
+    join(root, "bin", "agent-autoloop.ts"),
+    `
+    import {spawnSync} from 'node:child_process';
+    import {writeFileSync} from 'node:fs';
+    if (process.argv[2] !== 'up') {
+      const r=spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ${JSON.stringify(join(source, "bin", "agent-autoloop.ts"))}, ...process.argv.slice(2)], {stdio:'inherit'});
+      process.exit(r.status ?? 1);
+    }
+    writeFileSync(process.env.AUDIT_STARTED, 'started');
+    process.on('SIGTERM',()=>{writeFileSync(process.env.AUDIT_STOPPED,'stopped');process.exit(0)});
+    if (process.env.AUDIT_HUB_FAIL) setTimeout(()=>process.exit(7),100);
+    setInterval(()=>{},1000);
+  `,
+  );
+  for (const name of ["codex", "osascript", "agent-autoloop"]) {
+    const file = join(root, "path", name);
+    writeFileSync(file, `#!/bin/sh\nexit ${name === "agent-autoloop" ? 99 : 0}\n`);
+    chmodSync(file, 0o755);
+  }
+  const home = join(root, "state");
+  const env: NodeJS.ProcessEnv & { AUDIT_STARTED: string; AUDIT_STOPPED: string } = {
+    ...process.env,
+    PATH: `${join(root, "path")}:${process.env.PATH}`,
+    AGENT_AUTOLOOP_HOME: home,
+    WORKSPACE_DIR: join(root, "workspace"),
+    WORKBENCH_DIR: join(root, "workbench"),
+    WORKBENCH_CMD: `${process.execPath} -e 'setTimeout(()=>process.exit(0),300)'`,
+    AGENT_AUTOLOOP_FORCE_RULES: "0",
+    AUTOLOOP_PORT: "41983",
+    AUDIT_STARTED: join(root, "started"),
+    AUDIT_STOPPED: join(root, "stopped"),
+  };
+  delete env.WORKBENCH_AUTOLOOP_KEY;
+  delete env.PERSONAL_WORKBENCH_CONFIG;
+  delete env.GITHUB_WEBHOOK_SECRET;
+  const run = (extra: NodeJS.ProcessEnv = {}) =>
+    spawnSync("bash", [join(recipe, "start-local-loop.sh")], {
+      env: { ...env, ...extra },
+      encoding: "utf8",
+      timeout: 5000,
+      killSignal: "SIGTERM",
+    });
+  return { root, home, env, run, clean: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+test("launcher runs real init, pins its repository CLI, and reuses private keys/config on restart", () => {
+  const f = launcherFixture();
+  try {
+    const first = f.run();
+    assert.equal(first.status, 0, first.stderr);
+    assert.ok(existsSync(f.env.AUDIT_STARTED));
+    assert.ok(existsSync(f.env.AUDIT_STOPPED));
+    const connection = join(f.home, "workbench-recipe", "connection.json");
+    const before = readFileSync(connection, "utf8");
+    const configBefore = readFileSync(join(f.home, "config.json"), "utf8");
+    const second = f.run();
+    assert.equal(second.status, 0, second.stderr);
+    assert.equal(readFileSync(connection, "utf8"), before);
+    assert.equal(readFileSync(join(f.home, "config.json"), "utf8"), configBefore);
+  } finally {
+    f.clean();
+  }
+});
+
+test("launcher rejects a rules-only or secrets-only home before real init mutates it", () => {
+  for (const name of ["rules.json", "secrets.env", "config.json"]) {
+    const f = launcherFixture();
+    try {
+      mkdirSync(f.home);
+      writeFileSync(join(f.home, name), "sentinel");
+      const result = f.run({ AGENT_AUTOLOOP_FORCE_RULES: "1" });
+      assert.notEqual(result.status, 0);
+      assert.equal(readFileSync(join(f.home, name), "utf8"), "sentinel");
+      assert.equal(existsSync(join(f.home, "hub.db")), false);
+      if (name !== "config.json") assert.equal(existsSync(join(f.home, "config.json")), false);
+    } finally {
+      f.clean();
+    }
+  }
+});
+
+test("launcher preserves original Workbench config and creates isolated active config", () => {
+  const f = launcherFixture();
+  try {
+    const original = join(f.root, "original.json");
+    const text = JSON.stringify({ server: { port: 17790 }, github: { enabled: false } });
+    writeFileSync(original, text);
+    const result = f.run({ PERSONAL_WORKBENCH_CONFIG: original });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(original, "utf8"), text);
+    const runtime = JSON.parse(readFileSync(join(f.home, "workbench-recipe", "runtime.json"), "utf8"));
+    assert.equal(runtime.attention.mode, "active");
+    assert.equal(runtime.server.port, 17790);
+    assert.equal(runtime.github.enabled, false);
+    assert.equal(runtime.sessions.enabled, false);
+    assert.ok(runtime.database.startsWith(f.home));
+    assert.ok(runtime.attention.stopFile.startsWith(f.home));
+    const connection = JSON.parse(readFileSync(runtime.hub.configFile, "utf8"));
+    assert.equal(connection.url, "http://127.0.0.1:41983");
+    assert.equal(connection.source.name, "workbench");
+    assert.ok(connection.owner);
+  } finally {
+    f.clean();
+  }
+});
+
+test("launcher refuses modified owned files and conflicting ports without overwriting secrets", () => {
+  const f = launcherFixture();
+  try {
+    assert.equal(f.run({ GITHUB_WEBHOOK_SECRET: "recipe-secret" }).status, 0);
+    const secret = readFileSync(join(f.home, "secrets.env"), "utf8");
+    assert.notEqual(f.run({ AUTOLOOP_PORT: "41984" }).status, 0);
+    assert.notEqual(f.run({ GITHUB_WEBHOOK_SECRET: "replacement" }).status, 0);
+    assert.equal(readFileSync(join(f.home, "secrets.env"), "utf8"), secret);
+    writeFileSync(join(f.home, "rules.json"), "changed");
+    assert.notEqual(f.run().status, 0);
+    assert.equal(readFileSync(join(f.home, "rules.json"), "utf8"), "changed");
+  } finally {
+    f.clean();
+  }
+});
+
+test("launcher returns the first child failure and stops its sibling", () => {
+  const f = launcherFixture();
+  try {
+    const hubFailure = f.run({
+      AUDIT_HUB_FAIL: "1",
+      WORKBENCH_CMD: `${process.execPath} -e 'setInterval(()=>{},1000)'`,
+    });
+    assert.equal(hubFailure.status, 7, hubFailure.stderr);
+    const wbFailure = f.run({ WORKBENCH_CMD: `${process.execPath} -e 'setTimeout(()=>process.exit(4),200)'` });
+    assert.equal(wbFailure.status, 4, wbFailure.stderr);
+    assert.ok(existsSync(f.env.AUDIT_STOPPED));
+  } finally {
+    f.clean();
+  }
+});
+
+test("launcher handles TERM and removes only its generated temporary state directory", async () => {
+  const f = launcherFixture();
+  try {
+    const script = join(f.root, "examples", "workbench-oss-dev", "start-local-loop.sh");
+    const child = spawn("bash", [script], {
+      env: { ...f.env, AGENT_AUTOLOOP_HOME: "", WORKBENCH_CMD: `${process.execPath} -e 'setInterval(()=>{},1000)'` },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      output += chunk;
+    });
+    const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+    try {
+      for (let i = 0; i < 100 && !existsSync(f.env.AUDIT_STARTED); i++)
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      assert.ok(existsSync(f.env.AUDIT_STARTED), output);
+      const match = output.match(/([^\s]+)\/workbench-recipe\/runtime.json/);
+      assert.ok(match, output);
+      child.kill("SIGTERM");
+      assert.equal(await exited, 143, output);
+      assert.ok(existsSync(f.env.AUDIT_STOPPED));
+      assert.equal(existsSync(match[1]!), false);
+      assert.ok(existsSync(f.root));
+    } finally {
+      child.kill("SIGTERM");
+      await exited;
+    }
+  } finally {
+    f.clean();
+  }
+});
+
+test(
+  "launcher refuses a pre-existing dangling config link without creating its target",
+  { skip: process.platform === "win32" },
+  () => {
+    const f = launcherFixture();
+    try {
+      mkdirSync(f.home);
+      const target = join(f.root, "foreign-config.json");
+      symlinkSync(target, join(f.home, "config.json"));
+      assert.notEqual(f.run().status, 0);
+      assert.equal(existsSync(target), false);
+      assert.equal(existsSync(join(f.home, "hub.db")), false);
+    } finally {
+      f.clean();
+    }
+  },
+);

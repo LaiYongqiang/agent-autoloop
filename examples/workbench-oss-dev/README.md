@@ -1,87 +1,57 @@
 # Workbench + agent-autoloop 开源维护联动模板
 
-把 `workbench-v2` 的项目状态事件和 GitHub Webhook 接进 `agent-autoloop`：可自动处理的 PR 维护事项（`ci_failed`、`conflict`、`review_prepare`）按对象串行交给 Codex 修复，需要本人拍板的事项走只读分诊并推卡片确认，不让外部事件正文决定由谁执行、在哪个目录或用什么权限。
+这份配方把 Workbench 的维护事项交给中台，自动处理类交给可编辑的 Codex，需要本人决定的事项交给只读分诊。事件正文只是资料；Agent、工作目录和权限来自规则。
 
-## 规则在做什么
+## 规则
 
-`rules.json` 定义了两个来源、两个 Agent 和三条规则：
+- `workbench-auto`：`workbench.auto` / `workbench.auto.*`，Codex 可编辑，`parallel: 1`，同对象续接会话。
+- `workbench-ask`：`workbench.ask` / `workbench.ask.*`，只读分诊，生成本人确认卡片。
+- `github-pr-ci`：GitHub `push`、`pull_request.*`、`check_suite.*`，只读跟进。
 
-- `workbench-auto`：接收 `workbench` 来源的 `workbench.auto` / `workbench.auto.*` 事件，交给 `codex`（`access: "edit"`，对应 Codex 的 `workspace-write`），按对象 `parallel: 1` 排队并开启 `resume: true` 延续会话。
-- `workbench-ask`：接收 `workbench` 来源的 `workbench.ask` / `workbench.ask.*` 事件，交给 `triage`（`access: "read"` 只读模式）整理背景与选项，通过 `ask` 卡片请本人决定。
-- `github-pr-ci`：接收 `github` 来源（`adapter: "github"`）的 `push`、`pull_request.*`、`check_suite.*` Webhook 事件，利用 `detail` 里的 `head=` / `branch=` / `prs=` 线索做只读分诊。
+模板有两个来源、两个 Agent、三条规则。`askFirst` 包括强推、合并 PR、对外发消息、修改权限、密钥变更等操作。规则不是安全隔离的替代品；执行权限仍由已安装 Codex 的运行环境约束。
 
-## 怎么接线
+## 本地启动
 
-1. **准备密钥与状态目录（不写死在仓库里）**
-
-   初始化一套本地中台（或者复用已有的 `~/.agent-autoloop`）：
-
-   ```bash
-   export AGENT_AUTOLOOP_HOME="$HOME/.agent-autoloop-oss"
-   agent-autoloop init --agent codex --port 3350 --no-service
-   ```
-
-   为 `workbench` 来源签发独立密钥（只把返回值放进环境变量，不要写进 Git）：
-
-   ```bash
-   export WORKBENCH_AUTOLOOP_KEY="$(agent-autoloop key new source workbench)"
-   ```
-
-   如果还要接 GitHub Webhook，把签名密钥放进 `$AGENT_AUTOLOOP_HOME/secrets.env`（权限 `600`）：
-
-   ```bash
-   AGENT_AUTOLOOP_SECRET_GITHUB=你的GitHubWebhook密钥
-   ```
-
-2. **合并并检查 `rules.json`**
-
-   把本目录的 `rules.json` 复制到 `$AGENT_AUTOLOOP_HOME/rules.json`，按实际环境修改：
-   - 把两处 `worker`（模板里是 `local`）改成 `$AGENT_AUTOLOOP_HOME/config.json` 里的 `worker.name`。
-   - 把三条规则里的 `cwd`（模板里是 `~/code/oss-repo`）改成你要维护的开源仓库绝对路径。
-
-   改完校验规则：
-
-   ```bash
-   agent-autoloop check
-   ```
-
-3. **打开 `workbench-v2` 的主动模式**
-
-   在 `workbench-v2` 配置里把 `attention.mode` 设为 `"active"`（不要用 `"shadow"`，否则只记录、不向中台派发可执行事件），并把中台地址和来源密钥通过环境变量传给 `workbench-v2`：
-
-   ```bash
-   export WORKBENCH_ATTENTION_MODE=active
-   export WORKBENCH_AUTOLOOP_URL=http://127.0.0.1:3350
-   export WORKBENCH_AUTOLOOP_KEY
-   ```
-
-4. **启动中台、接单程序与 Workbench**
-
-   `agent-autoloop up` 会在同一进程里同时拉起中台（hub）、接单程序（worker）和已配置的通道；也可以在另一个终端启动 `workbench-v2`：
-
-   ```bash
-   # 终端 1：启动中台 + worker
-   agent-autoloop up
-
-   # 终端 2：启动 workbench-v2（按你本地的启动命令）
-   npm start
-   ```
-
-## 一键本地启动脚本
-
-本目录提供了 `start-local-loop.sh`，可以用临时或指定的状态目录把 `agent-autoloop up` 和 `workbench-v2` 一起拉起来，退出时自动清理子进程，且不会打印任何密钥：
+需要 Node 24+、已安装并登录的 Codex，以及支持 `hub.configFile` 的 Workbench。脚本固定运行本仓库的中台 CLI，避免 PATH 里的其他版本。
 
 ```bash
 WORKSPACE_DIR=~/code/oss-repo \
 WORKBENCH_DIR=~/code/workbench-v2 \
+AGENT_AUTOLOOP_HOME=~/.agent-autoloop-oss \
+AUTOLOOP_PORT=3351 \
 ./examples/workbench-oss-dev/start-local-loop.sh
 ```
 
-常用环境变量：
+使用新的专用状态目录。已有 `rules.json`、`config.json`、`secrets.env` 或中台数据的目录会在初始化前拒绝，不修改、不覆盖。`AGENT_AUTOLOOP_FORCE_RULES` 不再是覆盖入口；已有安装需要手工合并规则，不能让这个启动器接管。
 
-- `WORKSPACE_DIR`（必填）：要维护的目标开源仓库路径。
-- `WORKBENCH_DIR`（可选）：本地 `workbench-v2` 仓库路径；设置了就会一起启动 `workbench-v2`。
-- `WORKBENCH_CMD`（可选）：启动 `workbench-v2` 的命令，默认 `npm start`。
-- `AGENT_AUTOLOOP_HOME`（可选）：状态目录，默认在临时目录下创建并在退出时提示路径。
-- `AGENT_AUTOLOOP_FORCE_RULES=1`（显式启用）：替换已有的 `rules.json`；默认不会覆盖，先备份再启用。
-- `AUTOLOOP_PORT`（可选）：中台监听端口，默认 `3350`。
+第一次启动会走真实 `init --no-service`，把本次创建的 starter rules 换成配方规则，并绑定目标目录和本机 worker。来源密钥只签发一次，保存在私有连接文件中，不打印。正常退出后保留自选状态目录；再次运行同一命令会核对配方记录的文件摘要并复用配置和密钥。文件被改过、工作区改变或显式端口冲突时拒绝启动，需使用新的专用目录。
+
+任一子进程退出就停止另一个，保留先退出进程的退出码；Ctrl+C / TERM 同样清理本次启动的进程组。中台已经派出的、由其接单程序单独管理的 Agent 轮次仍遵循中台本身的停止与恢复约定。
+
+## Workbench 私有配置
+
+状态目录中的 `workbench-recipe/` 包含权限为 600 的文件：
+
+- `connection.json`：中台地址、本人密钥、独立的 `workbench` 来源密钥。
+- `runtime.json`：`attention.mode=active`、`primary=hub`，`hub.configFile` 指向该连接文件。
+- `manifest.json`：配方文件摘要及目标工作区，用于安全复用。
+
+只给本次 Workbench 子进程设置 `PERSONAL_WORKBENCH_CONFIG=.../runtime.json`。原先的三个 `WORKBENCH_*` 环境变量不能配置当前 Workbench；脚本不会依靠它们。
+
+默认数据库和主动通知停止文件都在这个私有目录内；GitCode、GitHub、本机会话、日报、本地通知采集默认关闭，避免直接读取个人环境。需要保留自己的显式设置时可传 `PERSONAL_WORKBENCH_CONFIG=/path/to/original.json`：启动器只在首次创建时读取原文件，生成副本并设置中台接线，不改原文件。原配置显式指定的数据库、停止文件和采集设置会保留，请自行确认其目标；修改原配置后应使用新专用目录生成副本。
+
+## 常用参数
+
+| 环境变量                     | 用途                                                    |
+| ---------------------------- | ------------------------------------------------------- |
+| `WORKSPACE_DIR`              | 必填，目标仓库目录                                      |
+| `WORKBENCH_DIR`              | 可选；设置后同时启动 Workbench                          |
+| `WORKBENCH_CMD`              | 默认 `npm start`，在 Workbench 目录运行                 |
+| `AGENT_AUTOLOOP_HOME`        | 自选专用状态目录；省略则生成私有临时目录，退出时删除    |
+| `AGENT_AUTOLOOP_KEEP_HOME=1` | 保留脚本生成的临时目录，退出时显示路径                  |
+| `AUTOLOOP_PORT`              | 首次默认 3350；重启默认复用已存端口，显式冲突会拒绝     |
+| `PERSONAL_WORKBENCH_CONFIG`  | 首次只读复制的显式 Workbench 原始配置                   |
+| `WORKBENCH_AUTOLOOP_KEY`     | 可选，已有的 workbench 来源密钥；重启不得与已存密钥不同 |
+| `GITHUB_WEBHOOK_SECRET`      | 可选，首次写入私有 secrets.env；重启不得改变已有值      |
+
+没有 `WORKBENCH_DIR` 时只启动中台和接单程序。GitHub Webhook 入口为中台 `/v1/in/github`；是否暴露外网由你自己的反向代理和验签配置决定。
