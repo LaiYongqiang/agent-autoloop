@@ -3,7 +3,11 @@
 // parallel: 1, or resume: true; untrusted event detail overriding agent, cwd, or access; workbench.ask or github
 // webhook events failing to route to a read-only triage flow.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { decide } from "../kernel/decide.ts";
 import { empty, evolve, type Fact } from "../kernel/evolve.ts";
@@ -112,5 +116,32 @@ test("github webhook events (push, pull_request, check_suite) route to read-only
     assert.ok(job, `expected ${type} to be claimed`);
     assert.equal(job.agent.access, "read");
     hub.act("finish", job.run, job.token, { outcome: "done" });
+  }
+});
+
+test("the launcher refuses to overwrite an existing rules file without explicit force", () => {
+  const home = mkdtempSync(join(tmpdir(), "workbench-recipe-home-"));
+  const workspace = mkdtempSync(join(tmpdir(), "workbench-recipe-workspace-"));
+  const rulesFile = join(home, "rules.json");
+  const sentinel = '{"sentinel":true}\n';
+  try {
+    writeFileSync(join(home, "config.json"), JSON.stringify({ worker: { name: "local" } }), { mode: 0o600 });
+    writeFileSync(rulesFile, sentinel, { mode: 0o600 });
+    const script = fileURLToPath(new URL("../examples/workbench-oss-dev/start-local-loop.sh", import.meta.url));
+    const result = spawnSync("bash", [script], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        AGENT_AUTOLOOP_HOME: home,
+        WORKSPACE_DIR: workspace,
+        AGENT_AUTOLOOP_FORCE_RULES: "0",
+      },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /refusing to overwrite existing rules/);
+    assert.equal(readFileSync(rulesFile, "utf8"), sentinel);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(workspace, { recursive: true, force: true });
   }
 });

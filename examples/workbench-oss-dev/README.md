@@ -78,8 +78,10 @@ WORKBENCH_DIR=~/code/workbench-v2 \
 ```
 
 常用环境变量：
+
 - `WORKSPACE_DIR`（必填）：要维护的目标开源仓库路径。
 - `WORKBENCH_DIR`（可选）：本地 `workbench-v2` 仓库路径；设置了就会一起启动 `workbench-v2`。
 - `WORKBENCH_CMD`（可选）：启动 `workbench-v2` 的命令，默认 `npm start`。
 - `AGENT_AUTOLOOP_HOME`（可选）：状态目录，默认在临时目录下创建并在退出时提示路径。
+- `AGENT_AUTOLOOP_FORCE_RULES=1`（显式启用）：替换已有的 `rules.json`；默认不会覆盖，先备份再启用。
 - `AUTOLOOP_PORT`（可选）：中台监听端口，默认 `3350`。

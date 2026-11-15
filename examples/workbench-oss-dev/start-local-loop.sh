@@ -19,6 +19,7 @@ Environment variables:
   WORKBENCH_CMD          Optional. Command to start workbench-v2 (default: "npm start").
   AGENT_AUTOLOOP_HOME    Optional. Hub state directory (defaults to a private temp directory).
   AGENT_AUTOLOOP_KEEP_HOME Optional. Set to "1" to keep a generated temp directory on exit.
+  AGENT_AUTOLOOP_FORCE_RULES Optional. Set to "1" to explicitly replace an existing rules.json.
   AUTOLOOP_PORT          Optional. Hub listen port (default: 3350).
   WORKBENCH_AUTOLOOP_KEY Optional. Existing source key for "workbench"; generated if unset.
   GITHUB_WEBHOOK_SECRET  Optional. Written to secrets.env (0600) as AGENT_AUTOLOOP_SECRET_GITHUB.
@@ -92,6 +93,13 @@ if [[ ! -f "${AGENT_AUTOLOOP_HOME}/config.json" ]]; then
 fi
 
 # Bind the recipe's rules.json to the initialized worker name and target workspace.
+RULES_FILE="${AGENT_AUTOLOOP_HOME}/rules.json"
+if [[ -f "${RULES_FILE}" && "${AGENT_AUTOLOOP_FORCE_RULES:-0}" != "1" ]]; then
+  echo "Error: refusing to overwrite existing rules: ${RULES_FILE}" >&2
+  echo "Use a new dedicated AGENT_AUTOLOOP_HOME, or set AGENT_AUTOLOOP_FORCE_RULES=1 after backing it up." >&2
+  exit 1
+fi
+
 node -e '
 const fs = require("node:fs");
 const [configPath, templatePath, outPath, workspaceDir] = process.argv.slice(1);
@@ -106,7 +114,7 @@ for (const rule of rules.rules) {
   rule.cwd = workspaceDir;
 }
 fs.writeFileSync(outPath, `${JSON.stringify(rules, null, 2)}\n`, { mode: 0o600 });
-' "${AGENT_AUTOLOOP_HOME}/config.json" "${TEMPLATE_RULES}" "${AGENT_AUTOLOOP_HOME}/rules.json" "${WORKSPACE_DIR}"
+' "${AGENT_AUTOLOOP_HOME}/config.json" "${TEMPLATE_RULES}" "${RULES_FILE}" "${WORKSPACE_DIR}"
 
 if [[ -n "${GITHUB_WEBHOOK_SECRET:-}" ]]; then
   umask 077
