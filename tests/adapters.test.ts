@@ -309,6 +309,9 @@ test("Codex: new and resumed runs use only browser access configured for the bac
   for (const resume of [null, "thread-1"]) {
     const prompt = codex.command({ ...turn, resume }).at(-1)!;
     assert.match(prompt, /后台 codex exec/);
+    assert.match(prompt, /只有规则或其指定的 Skill 明确要求.*网页证据或执行网页操作/);
+    assert.match(prompt, /不得探测或调用浏览器、桌面控制工具/);
+    assert.match(prompt, /已有.*证据.*待恢复.*卡片.*不检查连接/);
     assert.match(prompt, /本轮实际可用的浏览器工具/);
     assert.match(prompt, /规则或 Skill.*浏览器入口/);
     assert.match(prompt, /桌面应用.*浏览器连接/);
