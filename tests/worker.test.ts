@@ -14,8 +14,9 @@
 // taken as told when the telling failed, tried without end, or not told again after it came back and went away again.
 // Session-cumulative usage must become per-launch deltas, including after a worker restart.
 // A shell replacing itself with the final move must not lose its identity before the exit file is published.
-// A failed or timed-out receipt repair must preserve the original business outcome; cancellation must reap a child
-// ignoring SIGTERM even after restart; adding usage must not turn a missing price into a reported zero.
+// A failed or timed-out receipt repair must preserve the original business outcome. A card wording warning must not
+// alter an accepted receipt, print its content in the worker log, or launch another turn.
+// Cancellation must reap a child ignoring SIGTERM even after restart; usage without a reported price stays unknown.
 // A plugin that can't read what it printed, or gives back nothing, ends the worker, holds the run for ever, counts a run still
 // going as ended, or starts its prompt again in a new session, whether the run ended or vanished; or hands in a session made
 // up here in place of the one it read while the run was going, which a retry can't go on in; trouble with one run, like a
@@ -545,6 +546,69 @@ test("a receipt that can't be read is asked for again in the same session, doing
   assert.deepEqual(hub.results[0].notice, [{ title: "看一眼", text: "这个" }]);
   assert.equal(hub.results[0].session, "s-1");
   assert.deepEqual(hub.results[0].usage, { input: 2, output: 2 }, "both turns count; no turn reported a price");
+});
+
+const plainSummary = "三个项目的本地记录已查，网页结果待查";
+const cardWordingWarning = "卡片文案需要写得更清楚";
+
+function cardMessage(receipt: Record<string, unknown>) {
+  return `session=copy-check\n${plainSummary}\n${FENCE}agent-autoloop\n${JSON.stringify(receipt)}\n${FENCE}\n`;
+}
+
+test("a card wording warning preserves an exact question and the rest of the receipt in one turn", async () => {
+  const hub = fakeHub();
+  const ask = [
+    {
+      key: "review-status",
+      title: "待同版本复审",
+      text: "上次的审查未完成。稍后只补核网页。请选择怎么继续。",
+      options: ["继续审查", "稍后再查"],
+      recommend: 0,
+      about: "Only check the outstanding web results.",
+    },
+  ];
+  const notice = [{ title: "发布排队中", text: "你现在不用处理。", fyi: true }];
+  const later = [{ key: "deploy", at: "2027-01-01T10:00:00+08:00", about: "Check rollout." }];
+  const resolve = [{ card: 2, reason: "The rollout is recorded as complete." }];
+  const events = [{ id: "review-recorded", type: "review.recorded", subject: "project", summary: "Review recorded" }];
+  const before = said("cards-original", cardMessage({ ask, notice, later, resolve, events }));
+  const launches = join(folder, "card-launches.txt");
+  const logs: string[] = [];
+  hub.jobs.push(job({ use: "scripted", command: [`echo turn >> "${launches}"; cat "${before}"`] }));
+  const w = worker(hub, { log: (line: string) => logs.push(line) });
+  await until(w, () => hub.results.length === 1);
+  const { run, token: _token, ...result } = hub.results[0];
+  assert.deepEqual(result, {
+    outcome: "done",
+    summary: plainSummary,
+    session: "copy-check",
+    usage: { input: 1, output: 1 },
+    ask,
+    notice,
+    later,
+    resolve,
+    events: events.map((event) => ({ ...event, detail: "", link: "", hops: 0 })),
+  });
+  assert.equal(readFileSync(launches, "utf8"), "turn\n");
+  assert.deepEqual(
+    logs.filter((line) => line.includes(cardWordingWarning)),
+    [`run ${run}: ${cardWordingWarning}`],
+  );
+});
+
+test("a wording warning leaves a notice identified by its original text intact", async () => {
+  const hub = fakeHub();
+  const notice = [{ title: "已经排队", text: "稍后只补核网页。" }];
+  const before = said("notice-original", cardMessage({ notice }));
+  const logs: string[] = [];
+  hub.jobs.push(job({ use: "scripted", command: [`cat "${before}"`] }));
+  const w = worker(hub, { log: (line: string) => logs.push(line) });
+  await until(w, () => hub.results.length === 1);
+  assert.deepEqual(hub.results[0].notice, notice);
+  assert.deepEqual(
+    logs.filter((line) => line.includes(cardWordingWarning)),
+    [`run ${hub.results[0].run}: ${cardWordingWarning}`],
+  );
 });
 
 test("a plugin with sessions and nothing to open gets to rewrite its receipt too", async () => {

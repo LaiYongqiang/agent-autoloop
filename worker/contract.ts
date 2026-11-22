@@ -5,6 +5,7 @@
 import { InputError } from "../kernel/errors.ts";
 import type { Job } from "../protocol/job.ts";
 import { parseResult, type Result } from "../protocol/validate.ts";
+import { cardCopyGuide } from "./card-copy.ts";
 
 const FAILED = ["没跑成", "FAILED"];
 const NOTHING = ["没事可做", "NOTHING"];
@@ -88,9 +89,9 @@ export function promptFor(job: Job, contextFile: string) {
  "later":[{"key":"这次复查的固定名字","at":"带时区的时间，比如 2026-11-05T09:00:00+08:00",\
 "about":"到时候查什么、怎么算过"}]${emits}}`,
     "```",
-    "- ask 和 notice 会打断人，能不发就不发。写给不看代码、也看不到这一轮对话的人：" +
-      "出了什么事，现在恢复没有，有什么影响，要他做什么或你的建议。不写技术缩写、状态码、文件路径和内部编号。" +
-      '确实要让他知道、但不用他做什么的 notice 才加 "fyi":true：它一样会推送，发完就结案，下一轮看不到。还没解决的事、没跑成的一轮不要加。',
+    "- ask 和 notice 会打断人，能不发就不发。写给不看代码、也看不到这一轮对话的人。",
+    ...cardCopyGuide,
+    '- 确实要让他知道、但不用他做什么的 notice 才加 "fyi":true：它一样会推送，发完就结案，下一轮看不到。还没解决的事、没跑成的一轮不要加。',
     "- resolve 只结 open 里列出的卡片，要到原处核实过；一条里有几件事要全部核实才能结。" +
       "读不到依据、只是另一件事做成了，都不能算解决。还在等人的卡片不用重发，它一直开着。",
     '- 取消 waiting 里的复查：later 里写 {"key":"它的 key","cancel":true}，不写 at 和 about。',
