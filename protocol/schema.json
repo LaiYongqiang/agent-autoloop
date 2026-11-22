@@ -247,6 +247,11 @@
           "type": "string",
           "maxLength": 500
         },
+        "limitedUntil": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "(Z|[+-]\\d\\d:\\d\\d)$"
+        },
         "session": {
           "type": "string",
           "maxLength": 500
@@ -291,6 +296,12 @@
         }
       },
       "required": ["outcome"],
+      "allOf": [
+        {
+          "if": { "required": ["limitedUntil"] },
+          "then": { "properties": { "outcome": { "const": "failed" } } }
+        }
+      ],
       "additionalProperties": false
     },
     "started": {
@@ -547,6 +558,12 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/context-decided"
+              }
+            },
+            "tags": {
+              "type": "array",
+              "items": {
+                "type": "string"
               }
             }
           },

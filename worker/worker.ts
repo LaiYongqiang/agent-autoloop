@@ -9,11 +9,11 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  promises as fs,
   readdirSync,
   readFileSync,
   readSync,
   renameSync,
-  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
@@ -24,9 +24,9 @@ import { HubError, type Hub } from "../protocol/client.ts";
 import { HOME } from "../host/home.ts";
 import { commandLine, processCommand } from "../host/command.ts";
 import type { Job } from "../protocol/job.ts";
-import { addUsage, type Notice, type Result } from "../protocol/validate.ts";
+import { addUsage, dateTime, type Notice, type Result } from "../protocol/validate.ts";
 import { adapterFor, type Adapter, type Reading, type Turn, type Usage } from "./agents.ts";
-import { promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
+import { fit, promptFor, readMessage, repairPrompt, resultFrom } from "./contract.ts";
 import { loadUsage, saveUsage, usageDelta } from "./usage.ts";
 
 const RUNS = path.join(HOME, "worker", "runs");
@@ -69,6 +69,7 @@ type Entry = {
   stopping?: number;
   why?: "cancel" | "timeout" | "finished";
   result?: Result;
+  limitedUntil?: string;
 };
 export type WorkerHub = Pick<Hub, "work" | "started" | "result">;
 export type WorkerOptions = {
@@ -82,11 +83,8 @@ export type WorkerOptions = {
   now?: () => number;
 };
 
-function save(entry: Entry) {
-  const file = path.join(entry.dir, "entry.json");
-  writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
-  renameSync(`${file}.tmp`, file);
-}
+const entryFile = (dir: string) => path.join(dir, "entry.json");
+const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 
 /** How far a launch took its session's total. One that didn't go on in that session started it from nothing. */
 function sessionRise(entry: Entry, { session, sessionUsage }: Reading) {
@@ -196,6 +194,10 @@ export function createWorker({
   let tries = 0;
   let blind = false;
   let tidied = -Infinity;
+  let restored = false;
+  let cleaning: Promise<void> | undefined;
+  const active = new Map<string, Entry>();
+  const unreadable = new Set<string>();
   const said = new Set<string>();
   /** Trouble that lasts comes round every second, and once in the log will do. */
   const sayOnce = (line: string) => {
@@ -204,14 +206,48 @@ export function createWorker({
   };
   mkdirSync(RUNS, { recursive: true, mode: 0o700 });
 
-  const entries = () =>
-    readdirSync(RUNS).flatMap((id) => {
-      try {
-        return [JSON.parse(readFileSync(path.join(RUNS, id, "entry.json"), "utf8")) as Entry];
-      } catch {
-        return [];
+  // Whoever holds the worker may ask before its first round, and sees the runs in hand then too.
+  const entries = () => {
+    if (!restored) restore();
+    return Array.from(active.values(), (entry) => ({ ...entry }));
+  };
+  const folders = async () =>
+    (await fs.readdir(RUNS, { withFileTypes: true }))
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(RUNS, entry.name));
+
+  function save(entry: Entry) {
+    const file = entryFile(entry.dir);
+    writeFileSync(`${file}.tmp`, JSON.stringify(entry), { mode: 0o600 });
+    renameSync(`${file}.tmp`, file);
+    // Keep the last persisted state even if a later update cannot be written.
+    active.set(entry.dir, { ...entry });
+  }
+
+  function recoverEntry(dir: string) {
+    try {
+      const entry = JSON.parse(readFileSync(entryFile(dir), "utf8")) as Entry;
+      if (!entry || !Number.isSafeInteger(entry.run)) throw new Error("invalid run entry");
+      active.set(dir, { ...entry, dir });
+      unreadable.delete(dir);
+    } catch (error) {
+      if (missing(error)) unreadable.delete(dir);
+      else {
+        unreadable.add(dir);
+        sayOnce(`couldn't recover ${dir}: ${error}`);
       }
-    });
+    }
+  }
+
+  /** Reads the folders once, when the worker starts or after the folder went wrong, not every round. */
+  function restore() {
+    active.clear();
+    unreadable.clear();
+    for (const entry of readdirSync(RUNS, { withFileTypes: true })) {
+      if (entry.isDirectory()) recoverEntry(path.join(RUNS, entry.name));
+    }
+    restored = true;
+  }
 
   /** Starts a turn of the agent: a process that outlives this one, leaving its output and exit code in files. */
   function launch(entry: Entry, adapter: Adapter, prompt: string) {
@@ -306,8 +342,10 @@ export function createWorker({
     log(`run ${entry.run} (${rule.name}) turn ${entry.turn} started, pid ${child.pid}`);
   }
 
-  function endWith(entry: Entry, result: Result) {
+  function endWith(entry: Entry, result: Result, limitedUntil?: string) {
     entry.result = result;
+    // Keep the stored receipt readable by a worker from before the quota field was added.
+    entry.limitedUntil = limitedUntil;
     save(entry);
   }
 
@@ -336,7 +374,7 @@ export function createWorker({
       save(entry);
       launch(entry, adapter, entry.prompt);
     } catch (error) {
-      endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+      endWith(entry, { outcome: "failed", error: fit(String((error as Error).message ?? error), 500) });
     }
   }
 
@@ -401,7 +439,8 @@ export function createWorker({
       if (entry.repairs) return discardReceipt(entry, adapter, error);
       // The conversation may not be there to go on in, or something else has it open: this go carries on in a new one.
       // Not once the turn has started: a new one would do its work again. The hub tries again later, in this one.
-      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started) {
+      // Out of quota, a new one would fail the same way.
+      if (entry.resume && !entry.triedFresh && entry.repairs === 0 && !seen.started && !seen.limitedUntil) {
         log(`run ${entry.run}: couldn't go on in ${entry.resume} (${error}); starting a new session`);
         entry.triedFresh = true;
         entry.resume = null;
@@ -410,10 +449,12 @@ export function createWorker({
           launch(entry, adapter, entry.prompt);
           return;
         } catch (failure) {
-          return endWith(entry, { outcome: "failed", error: String(failure).slice(0, 500) });
+          return endWith(entry, { outcome: "failed", error: fit(String(failure), 500) });
         }
       }
-      return endWith(entry, { outcome: "failed", error: error.slice(0, 500), ...known, ...usage });
+      // The hub refuses a whole result with a time it can't read, and the run would wait for a result that never comes.
+      const limitedUntil = dateTime(seen.limitedUntil) ? seen.limitedUntil : undefined;
+      return endWith(entry, { outcome: "failed", error: fit(error, 500), ...known, ...usage }, limitedUntil);
     }
     const { result, problem } = resultFrom(readMessage(seen.text), { session, usage: entry.usage });
     if (entry.repairs && !problem && result.outcome === "failed") return discardReceipt(entry, adapter, result.error!);
@@ -440,7 +481,7 @@ export function createWorker({
     try {
       adapter = await adapterFor(entry.job.agent.use);
     } catch (error) {
-      return endWith(entry, { outcome: "failed", error: String((error as Error).message).slice(0, 500) });
+      return endWith(entry, { outcome: "failed", error: fit(String((error as Error).message), 500) });
     }
     if (entry.turn === 0) {
       // The worker stopped while starting it, before anything was launched.
@@ -451,7 +492,7 @@ export function createWorker({
         });
         return launch(entry, adapter, entry.prompt);
       } catch (error) {
-        return endWith(entry, { outcome: "failed", error: String((error as Error).message ?? error).slice(0, 500) });
+        return endWith(entry, { outcome: "failed", error: fit(String((error as Error).message ?? error), 500) });
       }
     }
     const { exit } = files(entry);
@@ -528,7 +569,8 @@ export function createWorker({
   async function settle(entry: Entry) {
     if (!entry.result) return;
     try {
-      const answer = await hub.result(entry.run, entry.token, entry.result);
+      const result = entry.limitedUntil ? { ...entry.result, limitedUntil: entry.limitedUntil } : entry.result;
+      const answer = await hub.result(entry.run, entry.token, result);
       for (const item of answer?.rejected ?? []) log(`run ${entry.run}: not applied: ${JSON.stringify(item)}`);
       log(`run ${entry.run}: ${entry.result.outcome}`);
     } catch (error) {
@@ -537,7 +579,12 @@ export function createWorker({
       }
       log(`run ${entry.run}: the hub refused its result (${error.status}: ${error.message}); dropped`);
     }
-    unlinkSync(path.join(entry.dir, "entry.json"));
+    try {
+      unlinkSync(entryFile(entry.dir));
+    } catch (error) {
+      if (!missing(error)) throw error;
+    }
+    active.delete(entry.dir);
   }
 
   /** Nothing else can tell the owner when the hub is what's gone. */
@@ -575,11 +622,17 @@ export function createWorker({
 
   /** One round: look at what's in hand, hand in what's ended, come for more. Whether the hub could be reached. */
   async function tick() {
-    // Here and not in run: whatever drives the worker comes through here.
-    if (now() - tidied >= TIDY_EVERY) {
-      tidied = now();
-      tidy(tidied);
-    }
+    if (restored) {
+      try {
+        if (!statSync(RUNS).isDirectory()) throw new Error(`Not a directory: ${RUNS}`);
+      } catch (error) {
+        restored = false;
+        throw error;
+      }
+      for (const dir of unreadable) recoverEntry(dir);
+    } else restore();
+    const moment = now();
+    if (moment - tidied >= TIDY_EVERY) void tidy(moment);
     await eachEntry(check);
     await eachEntry(settle);
     const held = entries();
@@ -609,15 +662,30 @@ export function createWorker({
 
   /** Output of finished runs is kept a while for looking into, then goes. */
   function tidy(moment = now()) {
-    for (const id of readdirSync(RUNS)) {
-      const dir = path.join(RUNS, id);
-      try {
-        const expired = moment - statSync(dir).mtimeMs > KEEP_DAYS * 24 * 3600_000;
-        if (!existsSync(path.join(dir, "entry.json")) && expired) rmSync(dir, { recursive: true, force: true });
-      } catch (error) {
-        sayOnce(`couldn't clear ${dir}: ${error}`);
+    if (cleaning) return cleaning;
+    tidied = moment;
+    cleaning = (async () => {
+      for (const dir of await folders()) {
+        try {
+          if (active.has(dir) || moment - (await fs.stat(dir)).mtimeMs <= KEEP_DAYS * 24 * 3600_000) continue;
+          try {
+            await fs.access(entryFile(dir));
+            continue;
+          } catch (error) {
+            if (!missing(error)) throw error;
+          }
+          if (active.has(dir)) continue;
+          await fs.rm(dir, { recursive: true, force: true });
+        } catch (error) {
+          if (!missing(error)) sayOnce(`couldn't clear ${dir}: ${error}`);
+        }
       }
-    }
+    })()
+      .catch((error) => sayOnce(`couldn't list old runs: ${error}`))
+      .finally(() => {
+        cleaning = undefined;
+      });
+    return cleaning;
   }
 
   async function run(signalled: AbortSignal) {

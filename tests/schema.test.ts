@@ -56,6 +56,8 @@ test("wire schemas agree with event and receipt boundaries", () => {
     { outcome: "done" },
     { outcome: "done", events: [{ id: "x", type: "app.changed" }] },
     { outcome: "unknown" },
+    { outcome: "failed", limitedUntil: "2026-11-06T16:00:00+08:00" },
+    { outcome: "done", limitedUntil: "2026-11-06T16:00:00+08:00" },
     { outcome: "done", ask: [{ title: "选", text: "内容", options: ["一"] }] },
     { outcome: "done", ask: [{ title: "选", text: "内容", options: ["一", "二"], recommend: 2 }] },
     { outcome: "done", later: [{ key: "k", at: "badZ", about: "后来" }] },

@@ -12,8 +12,10 @@ import {
   configuration,
   eventsOf,
   jobOf,
+  limitOf,
   openInScope,
   pauseOf,
+  quotaProbe,
   routingOf,
   sourceOf,
   waitingOn,
@@ -40,6 +42,7 @@ export type Input = { type: string; args: any[] };
 const RESEND_AT = [0, 1, 3, 7, 15, 25, 35, 45, 55];
 /** The last resend and the minute it holds the card: after this a channel has given up. */
 const RESEND_WINDOW = 57 * MINUTE;
+const LIMIT_LONGEST = 8 * 24 * 60 * MINUTE;
 /** How long a chain of events causing events can get before it stops being dispatched. */
 const MAX_HOPS = 8;
 /** Failures in a row after which a run stops being retried: each try spends the owner's real tokens. */
@@ -155,6 +158,15 @@ const closeStopped = (draft: Draft, run: number, result: string) =>
 
 const closeOffline = (draft: Draft, worker: string) =>
   closeOpen(draft, (key) => key.startsWith(`worker:${worker}:offline:`), "连上了");
+
+/** An agent's usage limit is over; their shared card closes when nobody is waiting for that reset. */
+function lift(draft: Draft, agent: string, result: string) {
+  const { until } = draft.view.get("limits", agent)!;
+  set(draft, "limits", agent, null);
+  if (rows(draft.view, "limits", { until }).length === 0) {
+    closeOpen(draft, (key) => key === `limit:${until}`, result);
+  }
+}
 
 /** Whether a new stamp would tell nothing this one doesn't. One in the future means a clock was set back: it gets redone. */
 function justSeen({ now }: Draft, row?: Row) {
@@ -313,6 +325,8 @@ function claimNext(draft: Draft, worker: string, claim: string) {
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
+    // An agent out of quota fails each round within seconds: only one the owner asked for goes, to try it.
+    if (!quotaProbe(run) && limitOf(draft.view, rule.to, draft.now)) return false;
     const agentLimit = draft.rules.agents[rule.to].maxActive;
     return (
       Date.parse(run.not_before) <= draft.now &&
@@ -384,15 +398,20 @@ function briefError(error: string, run: number) {
 function retryLater(draft: Draft, run: Row, result: Result) {
   const { id } = run;
   const attempts = run.attempts + 1;
-  const notBefore = draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE);
   const error = (result.error ?? "").trim().replace(/[。.]+$/, "") || "没说原因";
+  const told = result.limitedUntil === undefined ? 0 : Date.parse(result.limitedUntil);
+  // A usage limit resets within a week. A time further off is misread, and would hold the agent that long.
+  const limitedUntil = told > draft.now && told <= draft.now + LIMIT_LONGEST ? told : 0;
+  if (limitedUntil) limit(draft, run, limitedUntil, error);
+  // Keep quota on the agent so a recovery or a rule reassignment also releases its waiting rounds.
+  const notBefore = limitedUntil ? draft.now : draft.now + Math.min(5 * MINUTE * 2 ** (attempts - 1), 60 * MINUTE);
   const unclaimed = nulls("claim", "claimed_at", "seen_at", "cancel_at");
   const rejected: Rejected[] = [];
   for (const what of ["ask", "resolve", "later", "events"] as const) {
     for (const _ of result[what] ?? []) rejected.push({ what, reason: "没跑成的一轮只能发通知" });
   }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
-  const failure = { attempts, error, ...unclaimed };
+  const failure = { attempts, error, manual_probe: 0, ...unclaimed };
   if (!ruleNamed(draft, run.rule)) {
     put(draft, "runs", id, failure);
     stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
@@ -415,15 +434,45 @@ function retryLater(draft: Draft, run: Row, result: Result) {
     }
     set(draft, "runs", other.id, null);
     if (other.resume) put(draft, "runs", id, { resume: other.resume });
+    if (quotaProbe(other)) put(draft, "runs", id, { manual: 1, manual_probe: 1, not_before: draft.at });
   }
   if (!result.notice?.some((notice) => !notice.fyi) && attempts === 3) {
     const clock = { timeZone: draft.rules.timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
-    const time = new Intl.DateTimeFormat("zh-CN", clock).format(notBefore);
+    const reset = limitOf(draft.view, ruleNamed(draft, run.rule)!.to, draft.now)?.until;
+    const time = new Intl.DateTimeFormat("zh-CN", clock).format(
+      reset ? Math.max(notBefore, Date.parse(reset)) : notBefore,
+    );
     const words = `连续 3 次自动处理没跑完（卡在：${briefError(error, id)}），${time} 会自动再试。`;
     notify(draft, `run:${id}:failing`, run.rule, words, threadOf(run));
   }
   assignQueued(draft, draft.view.get("runs", id)!);
   return rejected;
+}
+
+/** An agent out of quota gets no work until it resets, and the owner hears once when that is. */
+function limit(draft: Draft, run: Row, until: number, error: string) {
+  const held = limitOf(draft.view, run.agent, draft.now);
+  if (held && Date.parse(held.until) >= until) return;
+  if (draft.view.get("limits", run.agent)) lift(draft, run.agent, held ? "恢复时间推后了" : "恢复了");
+  put(draft, "limits", run.agent, {
+    agent: run.agent,
+    until: iso(until),
+    reason: error,
+    since: held?.since ?? draft.at,
+  });
+  const time = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: draft.rules.timezone,
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(until);
+  const words =
+    `有 Agent 用量到上限了，${time} 前不再派活给仍受限的 Agent。排着的和这期间新来的活都留着，到时自动接着做。` +
+    `运行 agent-autoloop status 可以查看当前受限项；想提前试，手动运行一条用到受限 Agent 的规则（agent-autoloop run），跑通就接着给它派活。`;
+  // Agents on one account are told the same moment: keyed by it, the owner hears of it once.
+  notify(draft, `limit:${iso(until)}`, "Agent 用量到上限", words);
 }
 
 function scheduleReview(draft: Draft, run: Row, later: Later) {
@@ -515,7 +564,12 @@ function finish(draft: Draft, id: number, token: string, given: unknown) {
     clearFiredTimers(draft, run);
     closeStopped(draft, id, "已停止");
   } else if (result.outcome === "failed") rejected = retryLater(draft, run, result);
-  else rejected = applyReceipt(draft, run, result);
+  else {
+    rejected = applyReceipt(draft, run, result);
+    // Only the owner's round is handed out while an agent is held: getting through says it works again.
+    const held = limitOf(draft.view, run.agent, draft.now);
+    if (held && quotaProbe(run) && run.claimed_at >= held.since) lift(draft, run.agent, "提前恢复了");
+  }
   put(draft, "runs", id, { last_answer: JSON.stringify(rejected) });
   return { rejected };
 }
@@ -588,6 +642,9 @@ function tick(draft: Draft) {
     if (pause.until === null || Date.parse(pause.until) > now) continue;
     set(draft, "pauses", pause.name, null);
     reopen(draft, pause.name, Date.parse(pause.until));
+  }
+  for (const limit of rows(draft.view, "limits")) {
+    if (Date.parse(limit.until) <= now) lift(draft, limit.agent, "恢复了");
   }
   for (const rule of rules) {
     if (eventRule(rule)) continue;
@@ -729,7 +786,7 @@ const CONTROL = {
     const eventId = recordEvent(draft, source, event, [name]);
     const run = enqueue(draft, rule, eventId, rule.parallel ? subject : "");
     // Waiting out a retry's backoff wouldn't be now: the owner asking is the go-ahead.
-    put(draft, "runs", run, { manual: 1, not_before: draft.at });
+    put(draft, "runs", run, { manual: 1, manual_probe: 1, not_before: draft.at });
     return { event: eventId, run };
   },
 };

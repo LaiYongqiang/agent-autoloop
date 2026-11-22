@@ -14,6 +14,14 @@ export function pauseOf(view: View, rule: Rule, now: number): Row | null {
   return row && (row.until === null || Date.parse(row.until) > now) ? row : null;
 }
 
+/** The usage limit an agent has hit and that hasn't reset yet: until then none of its rounds is handed out. */
+export function limitOf(view: View, agent: string, now: number): Row | null {
+  const row = view.get("limits", agent);
+  return row && Date.parse(row.until) > now ? row : null;
+}
+
+export const quotaProbe = (run: Row): boolean => Boolean(run.manual_probe ?? (run.attempts === 0 && run.manual));
+
 export const workerOf = (view: View, run: Row) => configuration(view, run.rules_version).agents[run.agent]?.worker;
 export function agentsOf(view: View, worker: string) {
   const agents = Object.entries(configuration(view).agents);
@@ -28,7 +36,10 @@ export const workers = (view: View) =>
 /** What a worker's agents have on: runs in hand and runs ready to be claimed. */
 export function waitingOn(view: View, worker: string, now: number) {
   return rows(view, "runs", { state: ["queued", "claimed"] }).filter(
-    (run) => workerOf(view, run) === worker && (run.state === "claimed" || Date.parse(run.not_before) <= now),
+    (run) =>
+      workerOf(view, run) === worker &&
+      (run.state === "claimed" ||
+        (Date.parse(run.not_before) <= now && (quotaProbe(run) || !limitOf(view, run.agent, now)))),
   );
 }
 
@@ -141,7 +152,7 @@ export function cardView(card: Row, env: Environment, ref: string | null = null,
 
 export function jobOf(view: View, run: Row, env: Environment): Job {
   const rules = configuration(view, run.rules_version);
-  const { name, cwd, skill, prompt, title, emits } = ruleOf(rules, run.rule)!;
+  const { name, cwd, skill, prompt, title, emits, tags } = ruleOf(rules, run.rule)!;
   const { maxActive: _maxActive, ...agent } = rules.agents[run.agent];
   const events = eventsOf(view, run.id);
   const eventIds = events.map((event) => event.id);
@@ -205,6 +216,7 @@ export function jobOf(view: View, run: Row, env: Environment): Job {
         .map(({ id, title, choice, answer, options, decided_at }) => {
           return { card: id, title, choice: choice === null ? answer : JSON.parse(options)[choice], at: decided_at };
         }),
+      ...(tags && { tags }),
     },
   };
 }

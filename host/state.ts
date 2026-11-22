@@ -4,7 +4,7 @@ import type { SQLInputValue } from "node:sqlite";
 import { describeCron, dayStart, nextRun, parseCron } from "../kernel/cron.ts";
 import { SEEN_EVERY } from "../kernel/due.ts";
 import { iso, type Row } from "../kernel/evolve.ts";
-import type { cardView } from "../kernel/query.ts";
+import { quotaProbe, type cardView } from "../kernel/query.ts";
 import { cronOf, eventRule, SCHEDULE, type Rules } from "../kernel/rules.ts";
 
 /** The columns of the read-only SQL views over the projections, which the queries here read. */
@@ -12,7 +12,7 @@ const VIEWS = {
   events: "id source key type subject summary detail link routed paused received_at",
   runs:
     "id rule agent grp lane state attempts not_before claim last_result cancel_at resume session link created_at " +
-    "claimed_at seen_at finished_at manual summary error usage",
+    "claimed_at seen_at finished_at manual manual_probe summary error usage",
   run_events: "run_id event_id",
   cards:
     "id key kind title text options recommend about state fyi quiet choice answer by result rule lane grp source " +
@@ -23,6 +23,7 @@ const VIEWS = {
   seen: "kind name seen_at",
   keys: "kind name hash created_at",
   pauses: "name by reason since until",
+  limits: "agent until reason since",
 };
 
 /** Made anew at every start, so changing them takes no rebuild and no migration. */
@@ -123,17 +124,26 @@ export function skippedOf(all: Reads["all"], rule: string, since: string, everyt
   return { count, events: events.map(skippedView) };
 }
 
-function runView(run: Row, all: Reads["all"]) {
+/** A rule's tags by its name, as the rules are now: none for one without them or no longer there. */
+function tagsOf(rules: Rules) {
+  const tags = new Map(rules.rules.map((rule) => [rule.name, rule.tags ?? []]));
+  return (rule: string) => tags.get(rule) ?? [];
+}
+
+function runView(run: Row, all: Reads["all"], tags: string[], until?: string) {
+  const notBefore =
+    run.state === "queued" && !quotaProbe(run) && until && until > run.not_before ? until : run.not_before;
   return {
     id: run.id as number,
     rule: run.rule,
+    tags,
     agent: run.agent,
     state: run.state,
     attempts: run.attempts,
     createdAt: run.created_at,
     claimedAt: run.claimed_at,
     finishedAt: run.finished_at,
-    notBefore: run.not_before,
+    notBefore,
     summary: run.summary ?? "",
     error: run.error ?? "",
     link: run.link ?? "",
@@ -145,7 +155,7 @@ function runView(run: Row, all: Reads["all"]) {
   };
 }
 
-export function ruleHistory(all: Reads["all"], rule: string, before?: number) {
+export function ruleHistory(all: Reads["all"], rules: Rules, rule: string, before?: number) {
   const limit = 20;
   const rows = all<Row>(
     `SELECT * FROM runs WHERE rule = ? AND state NOT IN ('queued', 'claimed') ${before === undefined ? "" : "AND id < ?"}
@@ -153,7 +163,7 @@ export function ruleHistory(all: Reads["all"], rule: string, before?: number) {
     before === undefined ? [rule, limit + 1] : [rule, before, limit + 1],
   );
   return {
-    runs: rows.slice(0, limit).map((run) => runView(run, all)),
+    runs: rows.slice(0, limit).map((run) => runView(run, all, tagsOf(rules)(rule))),
     nextBefore: rows.length > limit ? rows[limit - 1].id : null,
   };
 }
@@ -202,6 +212,13 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     const { by, reason, since, until, skipped } = pause;
     return { by, reason, since, until, skipped };
   };
+  const tags = tagsOf(rules);
+  // Like a pause, a limit past its end is already inactive before the next tick.
+  const limits = new Map(
+    all<Row>("SELECT agent, until, reason, since FROM limits WHERE until > ?", [iso(now)]).map(
+      ({ agent, until, reason, since }) => [agent, { until, reason, since }],
+    ),
+  );
   const skippedAt = new Map(
     all<Row>("SELECT rule, skipped_at FROM schedules").map((row) => [row.rule, row.skipped_at]),
   );
@@ -211,8 +228,13 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     spending: spendingOf(all, now, rules.timezone),
     totals: { ...tally(counts), attention: openCards.length },
     // The owner's own: which matter a card is about, and what its asker left for whoever carries on. Channels don't get them.
-    cards: openCards.map((card) => ({ ...view(card), lane: card.lane, about: card.about })),
-    recentCards: recentCards.map((card) => ({ ...view(card), lane: card.lane, about: card.about })),
+    cards: openCards.map((card) => ({ ...view(card), tags: tags(card.rule), lane: card.lane, about: card.about })),
+    recentCards: recentCards.map((card) => ({
+      ...view(card),
+      tags: tags(card.rule),
+      lane: card.lane,
+      about: card.about,
+    })),
     timers: timers.map(({ rule, lane, key, about, at }) => ({ rule, lane, key, about, at })),
     sources: Object.entries(rules.sources).map(([id, { name }]) => {
       const events = all<Row>("SELECT COUNT(*) AS n FROM events WHERE source = ?", [id])[0].n as number;
@@ -222,6 +244,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
       id: rule.name,
       name: rule.name,
       group: rule.group,
+      tags: rule.tags ?? [],
       agent: rule.to,
       source: eventRule(rule) ? rule.when.source : SCHEDULE,
       types: eventRule(rule) ? rule.when.types : [],
@@ -240,7 +263,8 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     }),
     agents: Object.entries(rules.agents).map(([id, { name, use, worker, program }]) => {
       const totals = tally(counts.filter((row) => row.agent === id));
-      return { id, name, use, worker, ...(program && { program }), ...presence(`worker:${worker}`), totals };
+      const limited = limits.get(id) ?? null;
+      return { id, name, use, worker, ...(program && { program }), ...presence(`worker:${worker}`), totals, limited };
     }),
     channels: Object.entries(rules.channels).map(([id, { name }]) => {
       // Coming back says the channel's program runs, not that a card got through: the last one it was given says that.
@@ -255,7 +279,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
         : undefined;
       return { id, name, ...presence(`channel:${id}`), ...(lastFailure && { lastFailure }) };
     }),
-    runs: visible.map((run) => runView(run, all)),
+    runs: visible.map((run) => runView(run, all, tags(run.rule), limits.get(run.agent)?.until)),
     hasMore,
     nextBefore: hasMore ? page[PAGE - 1].id : null,
     unrouted: unrouted(),
