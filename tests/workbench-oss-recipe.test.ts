@@ -164,6 +164,11 @@ function launcherFixture() {
   const recipe = join(root, "examples", "workbench-oss-dev");
   mkdirSync(recipe, { recursive: true });
   mkdirSync(join(root, "bin"));
+  mkdirSync(join(root, "host"));
+  writeFileSync(
+    join(root, "host", "runtime.ts"),
+    `export { db, whose } from ${JSON.stringify(new URL("../host/runtime.ts", import.meta.url).href)};`,
+  );
   mkdirSync(join(root, "path"));
   mkdirSync(join(root, "workspace"));
   mkdirSync(join(root, "workbench"));
@@ -252,16 +257,16 @@ test("a new recipe refuses a foreign source key and issues its own on retry", ()
       [
         "--input-type=module",
         "-e",
-        `import { whose, execute } from ${JSON.stringify(new URL("../host/runtime.ts", import.meta.url).href)};
+        `import { whose, addKey } from ${JSON.stringify(new URL("../host/runtime.ts", import.meta.url).href)};
          if (whose("source", process.env.RECIPE_TEST_KEY) !== "workbench") process.exit(1);
-         execute("removeKey", ["source", "workbench"]);`,
+         addKey("source", "workbench");`,
       ],
       { env: { ...f.env, RECIPE_TEST_KEY: source.key }, encoding: "utf8" },
     );
     assert.equal(check.status, 0, check.stderr);
     const missing = f.run();
     assert.notEqual(missing.status, 0);
-    assert.match(missing.stderr, /缺少 Workbench 来源密钥/);
+    assert.match(missing.stderr, /Workbench 来源密钥/);
   } finally {
     f.clean();
   }
@@ -278,6 +283,22 @@ test("bad first-run configuration leaves the same home available for a corrected
     writeFileSync(original, "{}");
     const retry = f.run({ PERSONAL_WORKBENCH_CONFIG: original });
     assert.equal(retry.status, 0, retry.stderr);
+  } finally {
+    f.clean();
+  }
+});
+
+test("an inherited Hub rules override cannot write outside the recipe or replace its rules", () => {
+  const f = launcherFixture();
+  try {
+    const external = join(f.root, "external-rules.json");
+    const initial = f.run({ AGENT_AUTOLOOP_RULES: external });
+    assert.equal(initial.status, 0, initial.stderr);
+    assert.equal(existsSync(external), false);
+    writeFileSync(external, "not recipe rules");
+    const restart = f.run({ AGENT_AUTOLOOP_RULES: external });
+    assert.equal(restart.status, 0, restart.stderr);
+    assert.equal(readFileSync(external, "utf8"), "not recipe rules");
   } finally {
     f.clean();
   }

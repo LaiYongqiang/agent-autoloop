@@ -17,7 +17,7 @@ import { fileURLToPath } from "node:url";
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 const cli = path.resolve(directory, "../../bin/agent-autoloop.ts");
-const environment = { ...process.env };
+const environment = process.env;
 let generated = false;
 let home;
 const children = [];
@@ -39,7 +39,7 @@ function portValue(value) {
     throw new Error("AUTOLOOP_PORT 必须是 1 到 65535 的整数。");
   return Number(value);
 }
-function prepare() {
+async function prepare() {
   if (!environment.WORKSPACE_DIR) throw new Error("WORKSPACE_DIR is required.");
   const workspace = realpathSync(environment.WORKSPACE_DIR);
   if (environment.WORKBENCH_DIR) environment.WORKBENCH_DIR = realpathSync(environment.WORKBENCH_DIR);
@@ -55,6 +55,7 @@ function prepare() {
   const rulesFile = path.join(home, "rules.json");
   const secretsFile = path.join(home, "secrets.env");
   environment.AGENT_AUTOLOOP_HOME = home;
+  environment.AGENT_AUTOLOOP_RULES = rulesFile;
   let port;
   if (existsSync(manifestFile)) {
     const manifest = json(manifestFile);
@@ -82,8 +83,14 @@ function prepare() {
       throw new Error("GitHub 密钥与该配方已有设置不同，拒绝覆盖。");
     if (environment.WORKBENCH_AUTOLOOP_KEY && connection.source.key !== environment.WORKBENCH_AUTOLOOP_KEY)
       throw new Error("来源密钥与该配方已有设置不同，拒绝轮换。");
-    if (!/^source workbench /m.test(command(["key", "list"])))
-      throw new Error("这个中台缺少 Workbench 来源密钥。请保留旧目录，使用新的专用目录启动配方。");
+    // Check the same credential and scope the Hub uses for incoming events, after selecting this recipe's home.
+    const { db, whose } = await import("../../host/runtime.ts");
+    try {
+      if (whose("source", connection.source.key) !== "workbench")
+        throw new Error("这个中台不接受已存的 Workbench 来源密钥。请保留旧目录，使用新的专用目录启动配方。");
+    } finally {
+      db.close();
+    }
   } else {
     // Refuse before init, chmod, or credential creation can touch someone else's installation.
     for (const file of [
@@ -208,7 +215,7 @@ async function supervise(port) {
   }
 }
 try {
-  process.exitCode = await supervise(prepare());
+  process.exitCode = await supervise(await prepare());
 } catch (error) {
   console.error(`Error: ${error.message}`);
   process.exitCode = 1;
