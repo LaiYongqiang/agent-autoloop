@@ -17,6 +17,19 @@
         "--receipt"
       ],
       "timeout": 3
+    },
+    "github-verify": {
+      "name": "GitHub 单对象核实",
+      "worker": "github-worker",
+      "use": "command",
+      "access": "read",
+      "command": [
+        "node",
+        "/path/to/plugins/github/hub-collect.ts",
+        "{\"repos\":[\"Owner/Repository\",\"Owner/Other\"],\"author\":\"login\"}",
+        "--receipt"
+      ],
+      "timeout": 3
     }
   },
   "rules": [
@@ -32,7 +45,7 @@
     {
       "name": "核实 GitHub",
       "when": { "source": "github-request", "types": ["github.verify.requested"] },
-      "to": "github-collect",
+      "to": "github-verify",
       "cwd": "/path/to/worker-directory",
       "parallel": 1,
       "tell": "never",
