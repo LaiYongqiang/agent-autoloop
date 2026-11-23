@@ -9,7 +9,7 @@ import {
   realpathSync,
   rmSync,
 } from "node:fs";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -20,19 +20,25 @@ const cli = path.resolve(directory, "../../bin/agent-autoloop.ts");
 const environment = process.env;
 let generated = false;
 let home;
+let stopCode;
 const children = [];
 const json = (file) => JSON.parse(readFileSync(file, "utf8"));
 const hash = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
 const privateJson = (file, value) =>
   writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: "wx" });
-function command(args) {
-  const result = spawnSync(process.execPath, ["--disable-warning=ExperimentalWarning", cli, ...args], {
-    env: environment,
-    encoding: "utf8",
-  });
-  // CLI stdout may contain newly issued credentials.
-  if (result.error || result.status !== 0) throw new Error(`中台命令 ${args[0]} 失败，请检查专用状态目录。`);
-  return result.stdout.trim();
+async function command(args) {
+  if (stopCode !== undefined) throw new Error("配方初始化已停止。");
+  const entry = start(process.execPath, ["--disable-warning=ExperimentalWarning", cli, ...args], undefined, true);
+  let output = "";
+  entry.child.stdout.setEncoding("utf8").on("data", (chunk) => (output += chunk));
+  try {
+    // CLI stdout may contain newly issued credentials.
+    if ((await entry.done) !== 0 || stopCode !== undefined)
+      throw new Error(`中台命令 ${args[0]} 失败，请检查专用状态目录。`);
+    return output.trim();
+  } finally {
+    children.splice(children.indexOf(entry), 1);
+  }
 }
 function portValue(value) {
   if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 65535)
@@ -113,7 +119,7 @@ async function prepare() {
     port = requestedPort ?? 3350;
     mkdirSync(home, { recursive: true, mode: 0o700 });
     chmodSync(home, 0o700);
-    command(["init", "--agent", "codex", "--port", String(port), "--no-service"]);
+    await command(["init", "--agent", "codex", "--port", String(port), "--no-service"]);
     const config = json(configFile);
     const rules = json(path.join(directory, "rules.json"));
     if (!config.worker?.name) throw new Error("新建配置缺少 worker.name。");
@@ -129,7 +135,7 @@ async function prepare() {
       });
     }
     mkdirSync(recipe, { mode: 0o700 });
-    const key = command(["key", "new", "source", "workbench"]);
+    const key = await command(["key", "new", "source", "workbench"]);
     const connectionFile = path.join(recipe, "connection.json");
     privateJson(connectionFile, { url: config.url, owner: config.owner, source: { name: "workbench", key } });
     const runtime = {
@@ -146,7 +152,7 @@ async function prepare() {
     for (const name of ["gitcode", "github", "sessions", "reports", "notifications"])
       runtime[name] = raw[name] ?? { enabled: false };
     privateJson(path.join(recipe, "runtime.json"), runtime);
-    command(["check"]);
+    await command(["check"]);
     const files = ["config.json", "rules.json", "workbench-recipe/connection.json", "workbench-recipe/runtime.json"];
     if (existsSync(secretsFile)) files.push("secrets.env");
     privateJson(manifestFile, {
@@ -154,23 +160,23 @@ async function prepare() {
       files: Object.fromEntries(files.map((file) => [file, hash(path.join(home, file))])),
     });
   }
-  command(["check"]);
+  await command(["check"]);
   environment.PERSONAL_WORKBENCH_CONFIG = path.join(recipe, "runtime.json");
   // Only the explicit private connection is consumed by Workbench.
   for (const name of ["WORKBENCH_AUTOLOOP_KEY", "WORKBENCH_AUTOLOOP_URL", "WORKBENCH_ATTENTION_MODE"])
     delete environment[name];
   return port;
 }
-function start(program, args, cwd) {
+function start(program, args, cwd, capture = false) {
   const child = spawn(program, args, {
     cwd,
     env: environment,
-    stdio: "inherit",
+    stdio: capture ? ["ignore", "pipe", "ignore"] : "inherit",
     detached: process.platform !== "win32",
   });
   const done = new Promise((resolve) => {
     child.once("error", () => resolve(1));
-    child.once("exit", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 130 : 143)));
+    child.once("close", (code, signal) => resolve(code ?? (signal === "SIGINT" ? 130 : 143)));
   });
   const entry = { child, done };
   children.push(entry);
@@ -185,16 +191,32 @@ function signalGroup(child, signal) {
     if (error.code !== "ESRCH") throw error;
   }
 }
-async function supervise(port) {
+async function supervise() {
   let requestedStop;
   const interrupted = new Promise((resolve) => {
     requestedStop = resolve;
   });
-  const interrupt = () => requestedStop(130);
-  const terminate = () => requestedStop(143);
+  let force;
+  function stopChildren() {
+    if (!children.length || force) return;
+    for (const { child } of children) signalGroup(child, "SIGTERM");
+    force = setTimeout(() => {
+      for (const { child } of children) signalGroup(child, "SIGKILL");
+    }, 5000);
+    force.unref();
+  }
+  function stop(code) {
+    stopCode = code;
+    requestedStop(code);
+    stopChildren();
+  }
+  const interrupt = () => stop(130);
+  const terminate = () => stop(143);
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", terminate);
   try {
+    const port = await prepare();
+    if (stopCode !== undefined) return stopCode;
     console.log(`启动专用中台：http://127.0.0.1:${port}`);
     start(process.execPath, ["--disable-warning=ExperimentalWarning", cli, "up"]);
     if (environment.WORKBENCH_DIR) {
@@ -202,12 +224,11 @@ async function supervise(port) {
       start("bash", ["-c", `exec ${environment.WORKBENCH_CMD || "npm start"}`], environment.WORKBENCH_DIR);
     }
     return await Promise.race([interrupted, ...children.map(({ done }) => done)]);
+  } catch (error) {
+    if (stopCode !== undefined) return stopCode;
+    throw error;
   } finally {
-    for (const { child } of children) signalGroup(child, "SIGTERM");
-    const force = setTimeout(() => {
-      for (const { child } of children) signalGroup(child, "SIGKILL");
-    }, 5000);
-    force.unref();
+    stopChildren();
     await Promise.all(children.map(({ done }) => done));
     clearTimeout(force);
     process.removeListener("SIGINT", interrupt);
@@ -215,7 +236,7 @@ async function supervise(port) {
   }
 }
 try {
-  process.exitCode = await supervise(await prepare());
+  process.exitCode = await supervise();
 } catch (error) {
   console.error(`Error: ${error.message}`);
   process.exitCode = 1;
