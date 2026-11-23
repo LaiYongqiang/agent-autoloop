@@ -50,6 +50,52 @@ test("a configured request source can verify a single object without owner acces
   assert.equal(rejected, 2);
 });
 
+// The scheduled rounds each own one repository, so single-object verification for the others had
+// no command that would answer it. A list-serving command answers all of them in one place.
+test("a repository list serves single-object verification for every listed repository", () => {
+  const listed = { author: "LaiYongqiang", repos: ["HKUDS/DeepTutor", "LaiYongqiang/SleepSkip"] };
+  const request = (subject: string) => ({
+    source: "github-request",
+    type: "github.verify.requested",
+    subject,
+  });
+  const { requests, rejected } = githubHubRequests(listed, {
+    events: [
+      request("github:hkuds/deeptutor:pr:2475"),
+      request("github:laiyongqiang/sleepskip:pr:11"),
+      request("github:someone/unlisted:pr:1"),
+    ],
+  });
+  assert.deepEqual(requests, [
+    { mode: "verify", repo: "hkuds/deeptutor", kind: "pr", number: 2475 },
+    { mode: "verify", repo: "laiyongqiang/sleepskip", kind: "pr", number: 11 },
+  ]);
+  assert.equal(rejected, 1);
+});
+
+// The scheduled discovery rounds stay on their single-repository commands: one round covering every
+// repository would exceed the receipt the round has to carry.
+test("a repository list runs no discovery round of its own", async () => {
+  const listed = { author: "LaiYongqiang", repos: ["HKUDS/DeepTutor", "LaiYongqiang/SleepSkip"] };
+  assert.deepEqual(githubHubRequests(listed, { events: [tick] }), { requests: [], rejected: 1 });
+  const report = await runGitHubHubCollection(listed, { events: [tick] }, async () =>
+    assert.fail("reject before a remote call"),
+  );
+  assert.equal(report.status, "rejected");
+});
+
+test("an unusable entry fails the whole repository list instead of being skipped", () => {
+  assert.throws(() =>
+    githubHubRequests(
+      { author: "LaiYongqiang", repos: ["HKUDS/DeepTutor", "not-a-repo"] },
+      {
+        events: [manual],
+      },
+    ),
+  );
+  assert.throws(() => githubHubRequests({ author: "LaiYongqiang", repos: [] }, { events: [manual] }));
+});
+
 test("receipt preserves a failed observation and rejects missing or mismatched evidence", async () => {
   const report = await runGitHubHubCollection(config, { events: [manual] }, async () => {
     throw new Error("offline");

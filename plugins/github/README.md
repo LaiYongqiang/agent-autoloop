@@ -43,6 +43,12 @@ node plugins/github/collector.ts '{"mode":"verify","repo":"HKUDS/DeepTutor","kin
 
 接入 Hub 可参考 [`rules.example.json`](rules.example.json)。配置参数后加 `--receipt`，在对应规则中允许 `emits.source: "github-observation"` 和 `emits.types: ["github.collection.observed", "github.collection.evidence"]`。手动自助入口可以使用仅能提交 `github-request` 的来源密钥，规则只接 `github.verify.requested`，主体仍必须是授权范围内的对象键；不需要把本人密钥交给界面。
 
+### 多仓单对象核实（`repos` 清单）
+
+配置写成 `{"repos":["Owner/A","Owner/B"],"author":"login"}` 时，这条命令为清单内**每个**仓库的单对象核实请求作答，自己**不跑发现轮**。发现轮留在各仓库的单仓命令上：一轮发现若覆盖全部仓库，会超过单轮 99 块的回执上限，整包只回报 `partial / receipt_capacity`，等于丢掉这一轮。清单里有一项不合法，整份配置失败，不跳过该项继续。
+
+所以 Hub 侧是「每条定时发现各有一个单仓命令」+「一条只为核实服务的清单命令」：前者保住错峰节奏和每轮可分回执，后者让任一已接入仓库的单条刷新都有人作答。工作台的 `verify.<platform>.repositories` 要列出清单内全部仓库，否则页面不显示单条刷新入口。
+
 回执由一条 `github.collection.observed` 和若干 `github.collection.evidence` 组成，同一轮的 `subject` 为 `github:run:<轮次>`。`readGitHubReceipt` 核对分块完整性和哈希后恢复版本化报告。超出单轮回执容量只回报 `partial / receipt_capacity`，不发布截断的成功结果。应先核准私有仓库内容的留存范围：证据是 Base64 编码，不是加密。省略 `--receipt` 仍可在本机用第二行 JSON 调试。
 
 Hub 的 `done` 不代表 GitHub 核实成功；领域状态必须读回执。当前没有将报告接入 Workbench、持久化基线或替换现网 Tracker。不要在旧定时仍运行时开启生产定时；先验收受理与成功时间区分、失败保留旧结果、订阅生命周期、单派发及回退。
