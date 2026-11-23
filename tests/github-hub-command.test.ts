@@ -10,7 +10,9 @@ const tick = { source: "schedule", type: "schedule.tick", subject: "" };
 const manual = { source: "schedule", type: "run.manual", subject: "github:hkuds/deeptutor:pr:2475" };
 
 test("the same worker command maps a Hub tick to discovery and a manual target to one repository object", () => {
-  const { requests, rejected } = githubHubRequests(config, { events: [tick, tick, manual, manual] });
+  const { requests, rejected } = githubHubRequests(config, {
+    events: [tick, { ...manual, subject: "" }, manual, manual],
+  });
   assert.deepEqual(requests, [
     { mode: "discover", repo: "hkuds/deeptutor", author: "laiyongqiang" },
     { mode: "verify", repo: "hkuds/deeptutor", kind: "pr", number: 2475 },
@@ -22,7 +24,7 @@ test("an invalid or non-owner manual event cannot widen collection scope or fall
   const context = {
     events: [
       { ...manual, subject: "github:another/repo:pr:2475" },
-      { ...manual, subject: "" },
+      { ...manual, subject: "invalid" },
       { ...manual, source: "github" },
       { ...tick, source: "github" },
     ],
@@ -77,7 +79,10 @@ test("a repository list serves single-object verification for every listed repos
 // repository would exceed the receipt the round has to carry.
 test("a repository list runs no discovery round of its own", async () => {
   const listed = { author: "LaiYongqiang", repos: ["HKUDS/DeepTutor", "LaiYongqiang/SleepSkip"] };
-  assert.deepEqual(githubHubRequests(listed, { events: [tick] }), { requests: [], rejected: 1 });
+  assert.deepEqual(githubHubRequests(listed, { events: [tick, { ...manual, subject: "" }] }), {
+    requests: [],
+    rejected: 2,
+  });
   const report = await runGitHubHubCollection(listed, { events: [tick] }, async () =>
     assert.fail("reject before a remote call"),
   );

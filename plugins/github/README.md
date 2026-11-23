@@ -39,7 +39,7 @@ node plugins/github/collector.ts '{"mode":"verify","repo":"HKUDS/DeepTutor","kin
 
 ## Hub 集成边界
 
-`source.ts` 仍只同步验签、翻译。Hub 的既有 `command` worker 可执行 `node <绝对路径>/plugins/github/hub-collect.ts '{"repo":"HKUDS/DeepTutor","author":"LaiYongqiang"}'`。同一条 cron 规则收到 `schedule.tick` 就做作者发现；本人使用 `agent-autoloop run <规则> --subject github:hkuds/deeptutor:pr:2475` 则只核实该对象。不读手动理由、webhook 内容或外部链接来决定采集范围；空主体、错误对象键及跨仓主体会拒绝，不退回到整仓采集。可为规则设置 `parallel: 1`，一次只运行一个任务，并把定时、各单对象分到不同事项，防止互相合并。
+`source.ts` 仍只同步验签、翻译。Hub 的既有 `command` worker 可执行 `node <绝对路径>/plugins/github/hub-collect.ts '{"repo":"HKUDS/DeepTutor","author":"LaiYongqiang"}'`。同一条 cron 规则收到 `schedule.tick` 就做作者发现；本人使用 `agent-autoloop run <规则> --subject github:hkuds/deeptutor:pr:2475` 则只核实该对象。不读手动理由、webhook 内容或外部链接来决定采集范围；单仓发现命令也接受本人对同一计划规则发起的空主体手动运行，执行相同的作者发现。错误对象键、跨仓主体以及单对象核实命令的空主体会被拒绝。可为规则设置 `parallel: 1`，一次只运行一个任务，并把定时、各单对象分到不同事项，防止互相合并。
 
 接入 Hub 可参考 [`rules.example.json`](rules.example.json)。配置参数后加 `--receipt`，在对应规则中允许 `emits.source: "github-observation"` 和 `emits.types: ["github.collection.observed", "github.collection.evidence"]`。手动自助入口可以使用仅能提交 `github-request` 的来源密钥，规则只接 `github.verify.requested`，主体仍必须是授权范围内的对象键；不需要把本人密钥交给界面。
 

@@ -48,12 +48,12 @@ export function githubHubRequests(config: unknown, context: unknown) {
   for (const value of events) {
     const { source, type, subject } = record(value);
     let request: Request | null = null;
-    if (source === "schedule" && type === "schedule.tick" && subject === "") {
+    if (source === "schedule" && (type === "schedule.tick" || type === "run.manual") && subject === "") {
       // A list-serving command has no repository of its own to discover, so a tick is refused
       // rather than spent on whichever repository happens to be first.
       if (discovers) request = { mode: "discover", repo: repos[0], author };
     }
-    if (source === "schedule" && type === "run.manual") request = manualTarget(subject, repos);
+    if (source === "schedule" && type === "run.manual" && subject !== "") request = manualTarget(subject, repos);
     if (source === "github-request" && type === "github.verify.requested") request = manualTarget(subject, repos);
     if (request) unique.set(JSON.stringify(request), request);
     else rejected++;
