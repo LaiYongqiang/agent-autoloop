@@ -183,6 +183,10 @@ function launcherFixture() {
     import {writeFileSync} from 'node:fs';
     if (process.argv[2] !== 'up') {
       const r=spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', ${JSON.stringify(join(source, "bin", "agent-autoloop.ts"))}, ...process.argv.slice(2)], {stdio:'inherit'});
+      if (process.argv[2] === 'init' && r.status === 0 && process.env.AUDIT_DURING_INIT) {
+        writeFileSync(process.env.AUDIT_DURING_INIT, process.env.AGENT_AUTOLOOP_HOME);
+        await new Promise(resolve=>setTimeout(resolve, 1500));
+      }
       process.exit(r.status ?? 1);
     }
     writeFileSync(process.env.AUDIT_STARTED, 'started');
@@ -378,6 +382,42 @@ test("launcher returns the first child failure and stops its sibling", () => {
   }
 });
 
+async function waitForMarker(file: string, child: ReturnType<typeof spawn>, output: () => string) {
+  const deadline = Date.now() + 30_000;
+  while (!existsSync(file) && child.exitCode === null && child.signalCode === null && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.ok(
+    existsSync(file),
+    `launcher did not reach ${file} (exit ${child.exitCode}, signal ${child.signalCode}): ${output()}`,
+  );
+}
+
+test("TERM during real init removes the generated credentials and never starts the Hub", async () => {
+  const f = launcherFixture();
+  const marker = join(f.root, "init-issued");
+  const child = spawn("bash", [join(f.root, "examples", "workbench-oss-dev", "start-local-loop.sh")], {
+    env: { ...f.env, AGENT_AUTOLOOP_HOME: "", TMPDIR: f.root, AUDIT_DURING_INIT: marker },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
+  try {
+    await waitForMarker(marker, child, () => output);
+    const generated = readFileSync(marker, "utf8");
+    assert.ok(existsSync(join(generated, "master.key")));
+    child.kill("SIGTERM");
+    assert.equal(await exited, 143, output);
+    assert.equal(existsSync(generated), false);
+    assert.equal(existsSync(f.env.AUDIT_STARTED), false);
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+    f.clean();
+  }
+});
+
 test("launcher handles TERM and removes only its generated temporary state directory", async () => {
   const f = launcherFixture();
   try {
@@ -395,9 +435,7 @@ test("launcher handles TERM and removes only its generated temporary state direc
     });
     const exited = new Promise<number | null>((resolve) => child.once("exit", resolve));
     try {
-      for (let i = 0; i < 100 && !existsSync(f.env.AUDIT_STARTED); i++)
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      assert.ok(existsSync(f.env.AUDIT_STARTED), output);
+      await waitForMarker(f.env.AUDIT_STARTED, child, () => output);
       const match = output.match(/([^\s]+)\/workbench-recipe\/runtime.json/);
       assert.ok(match, output);
       child.kill("SIGTERM");
