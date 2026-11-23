@@ -1,7 +1,8 @@
 // Validates the workbench-oss-dev integration recipe against the real rules parser and kernel decide().
 // Failure cases: invalid rules.json schema or access values; workbench.auto failing to route with edit access,
 // parallel: 1, or resume: true; untrusted event detail overriding agent, cwd, or access; workbench.ask or github
-// webhook events failing to route to a read-only triage flow.
+// webhook events failing to route to a read-only triage flow; publishing a connection without a source credential,
+// or leaving an unstartable private installation after bad first-run inputs.
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
@@ -230,6 +231,53 @@ test("launcher runs real init, pins its repository CLI, and reuses private keys/
     assert.equal(second.status, 0, second.stderr);
     assert.equal(readFileSync(connection, "utf8"), before);
     assert.equal(readFileSync(join(f.home, "config.json"), "utf8"), configBefore);
+  } finally {
+    f.clean();
+  }
+});
+
+test("a new recipe refuses a foreign source key and issues its own on retry", () => {
+  const f = launcherFixture();
+  try {
+    const invalid = f.run({ WORKBENCH_AUTOLOOP_KEY: "foreign-key" });
+    assert.notEqual(invalid.status, 0);
+    assert.equal(existsSync(join(f.home, "hub.db")), false);
+    const first = f.run();
+    assert.equal(first.status, 0, first.stderr);
+    const { source } = JSON.parse(readFileSync(join(f.home, "workbench-recipe", "connection.json"), "utf8"));
+    const second = f.run({ WORKBENCH_AUTOLOOP_KEY: source.key });
+    assert.equal(second.status, 0, second.stderr);
+    const check = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { whose, execute } from ${JSON.stringify(new URL("../host/runtime.ts", import.meta.url).href)};
+         if (whose("source", process.env.RECIPE_TEST_KEY) !== "workbench") process.exit(1);
+         execute("removeKey", ["source", "workbench"]);`,
+      ],
+      { env: { ...f.env, RECIPE_TEST_KEY: source.key }, encoding: "utf8" },
+    );
+    assert.equal(check.status, 0, check.stderr);
+    const missing = f.run();
+    assert.notEqual(missing.status, 0);
+    assert.match(missing.stderr, /缺少 Workbench 来源密钥/);
+  } finally {
+    f.clean();
+  }
+});
+
+test("bad first-run configuration leaves the same home available for a corrected retry", () => {
+  const f = launcherFixture();
+  try {
+    const original = join(f.root, "original.json");
+    for (const input of [{ PERSONAL_WORKBENCH_CONFIG: original }, { GITHUB_WEBHOOK_SECRET: "bad\nsecret" }]) {
+      assert.notEqual(f.run(input).status, 0);
+      assert.equal(existsSync(join(f.home, "rules.json")), false);
+    }
+    writeFileSync(original, "{}");
+    const retry = f.run({ PERSONAL_WORKBENCH_CONFIG: original });
+    assert.equal(retry.status, 0, retry.stderr);
   } finally {
     f.clean();
   }

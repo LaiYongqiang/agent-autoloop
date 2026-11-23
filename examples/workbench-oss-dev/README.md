@@ -51,7 +51,7 @@ AUTOLOOP_PORT=3351 \
 | `AGENT_AUTOLOOP_KEEP_HOME=1` | 保留脚本生成的临时目录，退出时显示路径                  |
 | `AUTOLOOP_PORT`              | 首次默认 3350；重启默认复用已存端口，显式冲突会拒绝     |
 | `PERSONAL_WORKBENCH_CONFIG`  | 首次只读复制的显式 Workbench 原始配置                   |
-| `WORKBENCH_AUTOLOOP_KEY`     | 可选，已有的 workbench 来源密钥；重启不得与已存密钥不同 |
+| `WORKBENCH_AUTOLOOP_KEY`     | 首次启动请留空，让本中台签发来源密钥。重启时可传入已存密钥进行比对 |
 | `GITHUB_WEBHOOK_SECRET`      | 可选，首次写入私有 secrets.env；重启不得改变已有值      |
 
 没有 `WORKBENCH_DIR` 时只启动中台和接单程序。GitHub Webhook 入口为中台 `/v1/in/github`；是否暴露外网由你自己的反向代理和验签配置决定。

@@ -82,6 +82,8 @@ function prepare() {
       throw new Error("GitHub 密钥与该配方已有设置不同，拒绝覆盖。");
     if (environment.WORKBENCH_AUTOLOOP_KEY && connection.source.key !== environment.WORKBENCH_AUTOLOOP_KEY)
       throw new Error("来源密钥与该配方已有设置不同，拒绝轮换。");
+    if (!/^source workbench /m.test(command(["key", "list"])))
+      throw new Error("这个中台缺少 Workbench 来源密钥。请保留旧目录，使用新的专用目录启动配方。");
   } else {
     // Refuse before init, chmod, or credential creation can touch someone else's installation.
     for (const file of [
@@ -95,6 +97,12 @@ function prepare() {
       if (lstatSync(file, { throwIfNoEntry: false }))
         throw new Error(`refusing to overwrite existing rules/config/secrets: ${file}`);
     }
+    if (environment.WORKBENCH_AUTOLOOP_KEY)
+      throw new Error("首次启动请取消 WORKBENCH_AUTOLOOP_KEY，由这个中台为 Workbench 签发来源密钥。");
+    if (/[\r\n]/.test(environment.GITHUB_WEBHOOK_SECRET ?? "")) throw new Error("GitHub 密钥不能包含换行。");
+    const original = environment.PERSONAL_WORKBENCH_CONFIG;
+    const raw = original ? json(original) : {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Workbench 配置必须是 JSON 对象。");
     port = requestedPort ?? 3350;
     mkdirSync(home, { recursive: true, mode: 0o700 });
     chmodSync(home, 0o700);
@@ -108,18 +116,15 @@ function prepare() {
     writeFileSync(rulesFile, `${JSON.stringify(rules, null, 2)}\n`);
     chmodSync(rulesFile, 0o600);
     if (environment.GITHUB_WEBHOOK_SECRET !== undefined) {
-      if (/[\r\n]/.test(environment.GITHUB_WEBHOOK_SECRET)) throw new Error("GitHub 密钥不能包含换行。");
       writeFileSync(secretsFile, `AGENT_AUTOLOOP_SECRET_GITHUB=${environment.GITHUB_WEBHOOK_SECRET}\n`, {
         mode: 0o600,
         flag: "wx",
       });
     }
     mkdirSync(recipe, { mode: 0o700 });
-    const key = environment.WORKBENCH_AUTOLOOP_KEY || command(["key", "new", "source", "workbench"]);
+    const key = command(["key", "new", "source", "workbench"]);
     const connectionFile = path.join(recipe, "connection.json");
     privateJson(connectionFile, { url: config.url, owner: config.owner, source: { name: "workbench", key } });
-    const original = environment.PERSONAL_WORKBENCH_CONFIG;
-    const raw = original ? json(original) : {};
     const runtime = {
       ...raw,
       database: raw.database ?? path.join(recipe, "workbench.db"),

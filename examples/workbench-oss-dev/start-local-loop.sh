@@ -12,7 +12,7 @@ AGENT_AUTOLOOP_KEEP_HOME=1: retain a generated temporary directory on exit.
 AUTOLOOP_PORT: local hub port (default 3350 on first run; existing recipe port on restart).
 WORKBENCH_CMD: Workbench command (default npm start).
 PERSONAL_WORKBENCH_CONFIG: optional original config; read only to create a private copy.
-WORKBENCH_AUTOLOOP_KEY: optional existing workbench source key; reused, never printed.
+WORKBENCH_AUTOLOOP_KEY: leave unset on first run; on restart, optionally verify the saved source key.
 GITHUB_WEBHOOK_SECRET: optional first-run webhook secret; existing secrets are never overwritten.
 Existing installations are refused. Only verified files created by this recipe can be reused.
 HELP
