@@ -553,3 +553,22 @@ test("long CI reports reserve space for already serialized evidence", async () =
   assert.equal(ciReport.omitted, 0);
   assert.equal(ciReport.continued, 60 - ciReport.checks.length);
 });
+
+test("PR lag uses head to current target and requires an explicit comparison total", async () => {
+  const check = async (counts: object) => {
+    const events = await verify("pr", (path, params) => {
+      if (path === "/pulls/7") return pull;
+      if (path === "/pulls/7/files") return params.get("page") === "1" ? [{ filename: "one.ts" }] : [];
+      if (path === "/branches/release%2Fnext") return { commit: { sha: base } };
+      if (path === `/compare/${base}...${base}`) return { ahead_by: 0, files: [], truncated: false };
+      if (path === `/compare/${head}...${base}`) return counts;
+      return [];
+    });
+    const [overlap] = facet(events, "overlap");
+    assert.equal(overlap.coverage, "complete");
+    return overlap.behindCommits;
+  };
+  assert.equal(await check({ ahead_by: 3, commits: [{}], truncated: true }), 3);
+  assert.equal(await check({ total_commits: 0 }), 0);
+  assert.equal(await check({ commits: [{}], truncated: true }), undefined);
+});

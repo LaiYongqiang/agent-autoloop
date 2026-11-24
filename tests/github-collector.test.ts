@@ -701,3 +701,16 @@ test("signed comments retain release text and CI clues preserve webhook identity
   assert.throws(() => github({ headers, body: "{}", secret: "" }), /signature/);
   assert.throws(() => github({ headers: {}, body: "{}", secret: "k" }), /signature/);
 });
+
+test("PR lag counts commits on the pinned destination missing from this PR head", async () => {
+  const head = "b".repeat(40);
+  const collect = (ahead: unknown) =>
+    collectGitHub(verify, async (operation) => {
+      if (operation.type === "compare" && operation.oid === head && operation.ref === sha)
+        return { ahead_by: ahead, files: [] };
+      return read(operation);
+    });
+  assert.equal((await collect(3)).observations[0].fields?.behindCommits, 3);
+  assert.equal((await collect(0)).observations[0].fields?.behindCommits, 0);
+  assert.equal((await collect(null)).observations[0].fields?.behindCommits, undefined);
+});

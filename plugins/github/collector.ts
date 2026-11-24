@@ -408,12 +408,15 @@ function comparisonPaths(files: unknown[]) {
 
 function compareReader(read: GitHubRead) {
   const cache = new Map<string, ReturnType<typeof query>>();
-  return async (repo: string, pull: ReturnType<typeof pullFields>, problems: Problem[]) => {
-    if (!pull.files.length) return problems.some((problem) => problem.facet === "files") ? null : [];
-    const operation = { type: "compare" as const, repo, oid: pull.baseOid, ref: pull.baseRef };
+  const compare = (repo: string, oid: string, ref: string) => {
+    const operation = { type: "compare" as const, repo, oid, ref };
     const cacheKey = JSON.stringify(operation);
     if (!cache.has(cacheKey)) cache.set(cacheKey, query(read, operation));
-    const result = await cache.get(cacheKey)!;
+    return cache.get(cacheKey)!;
+  };
+  async function overlap(repo: string, pull: ReturnType<typeof pullFields>, problems: Problem[]) {
+    if (!pull.files.length) return problems.some((problem) => problem.facet === "files") ? null : [];
+    const result = await compare(repo, pull.baseOid, pull.baseRef);
     if (!result.value) {
       problems.push({ facet: "compare", reason: result.failure });
       return null;
@@ -426,10 +429,17 @@ function compareReader(read: GitHubRead) {
     }
     if (files.length >= compareLimit) problems.push({ facet: "compare", reason: "truncated" });
     return pull.files.filter((file) => paths.has(file));
-  };
+  }
+  async function lag(repo: string, pull: ReturnType<typeof pullFields>) {
+    const result = await compare(repo, pull.headOid, pull.baseOid);
+    const count = result.value?.ahead_by;
+    return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  }
+  return { overlap, lag };
 }
 
-type Fields = ReturnType<typeof baseFields> & Partial<ReturnType<typeof pullFields>> & { overlap?: string[] | null };
+type Fields = ReturnType<typeof baseFields> &
+  Partial<ReturnType<typeof pullFields>> & { overlap?: string[] | null; behindCommits?: number };
 type Observation = Target & {
   key: string;
   observedAt: string;
@@ -610,11 +620,16 @@ async function enrichPull(
 ): Promise<Fields> {
   if (target.kind !== "pr") return fields;
   const pull = pullFields(node, problems);
+  const [overlap, behindCommits] =
+    fields.state === "OPEN"
+      ? await Promise.all([compare.overlap(target.repo, pull, problems), compare.lag(target.repo, pull)])
+      : [[], undefined];
   return {
     ...fields,
     ...pull,
     ci: await resolveAttempts(pull.ci, target.repo, attempts, problems),
-    overlap: fields.state === "OPEN" ? await compare(target.repo, pull, problems) : [],
+    overlap,
+    ...(behindCommits !== undefined && { behindCommits }),
   };
 }
 

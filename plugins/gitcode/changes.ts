@@ -57,25 +57,40 @@ async function comparePaths(read: Read, root: string, baseSha: string, targetSha
   return { paths, reason: result.truncated === true ? "compare_truncated" : "compare_coverage_unknown" };
 }
 
+async function lag(read: Read, root: string, headSha: string, targetSha: string) {
+  const reply = await read(`${root}/compare/${headSha}...${targetSha}`);
+  if ("reason" in reply) return undefined;
+  const result = record(reply.value);
+  // The returned commit list may be only one page, even when all file paths fit.
+  return [result.ahead_by, result.total_commits].find(
+    (value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
+  );
+}
+
 async function overlapEvidence(
   read: Read,
   root: string,
   baseRef: string,
-  baseSha: string | null,
+  revision: ReturnType<typeof pullRevision>,
   paths: string[],
   reason: string | null,
   token: string,
 ) {
-  if (!baseSha || reason) return { paths: [], coverage: "failed", reason: reason || "missing_pr_revision" };
+  const { headSha, baseSha } = revision;
+  if (!headSha || !baseSha || reason) return { paths: [], coverage: "failed", reason: reason || "missing_pr_revision" };
   const branch = await resolveBranch(read, root, baseRef);
   if ("reason" in branch) return { paths: [], coverage: "failed", reason: branch.reason };
   const { targetSha } = branch;
-  const compared = await comparePaths(read, root, baseSha, targetSha, token);
+  const [compared, behindCommits] = await Promise.all([
+    comparePaths(read, root, baseSha, targetSha, token),
+    lag(read, root, headSha, targetSha),
+  ]);
   const baseChanges = new Set(compared.paths);
   const common = paths.filter((path) => baseChanges.has(path));
   return {
     paths: common,
     targetSha,
+    ...(behindCommits !== undefined && { behindCommits }),
     coverage: compared.reason ? "partial" : "complete",
     reason: compared.reason || undefined,
   };
@@ -166,7 +181,7 @@ export async function changes(read: Read, target: Target, item: Record<string, u
   const baseRef = record(item.base).ref;
   const invalid = await verifyRevision(read, path, target, revision, baseRef);
   const ref = typeof baseRef === "string" && !baseRef.includes(token) ? baseRef : "";
-  const overlap = await overlapEvidence(read, root, ref, revision.baseSha, paths, invalid, token);
+  const overlap = await overlapEvidence(read, root, ref, revision, paths, invalid, token);
   const bases = fallback && Object.values(fallback.diff);
   const basis =
     bases && !bases.some((sha) => sha === revision.baseSha)
