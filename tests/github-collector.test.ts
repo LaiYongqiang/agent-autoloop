@@ -71,6 +71,7 @@ const read: GitHubRead = async (operation) => {
   if (operation.type === "object")
     return { data: { repository: { nameWithOwner: repo, item: item(operation.kind, operation.number) } } };
   assert.equal(operation.type, "compare");
+  if (operation.oid === "b".repeat(40) && operation.ref === sha) return { ahead_by: 0, files: [] };
   assert.equal(operation.ref, "release/v2");
   assert.equal(operation.oid, sha);
   return { files: [{ filename: "src/example.ts" }, { filename: "README.md" }] };
@@ -123,7 +124,7 @@ test("search truncation, nested pagination and comparison limits cannot report u
     if (operation.type === "object" && operation.kind === "pr") {
       return { data: { repository: { nameWithOwner: repo, item: { ...item("pr"), reviews: connection([], true) } } } };
     }
-    if (operation.type === "compare")
+    if (operation.type === "compare" && operation.oid === sha)
       return { files: Array.from({ length: 300 }, (_, index) => ({ filename: `file-${index}` })) };
     return read(operation);
   });
@@ -152,7 +153,7 @@ test("wrong object identity is rejected and a compare failure preserves usable P
 
 test("upstream rename overlaps a file touched by the PR at the original path", async () => {
   const result = await collectGitHub(verify, async (operation) =>
-    operation.type === "compare"
+    operation.type === "compare" && operation.oid === sha
       ? { files: [{ filename: "src/renamed.ts", previous_filename: "src/example.ts" }] }
       : read(operation),
   );
@@ -163,7 +164,7 @@ test("upstream rename overlaps a file touched by the PR at the original path", a
 test("malformed comparison cannot certify an empty overlap", async () => {
   for (const wrong of [{}, { files: [{ filename: "src/renamed.ts", previous_filename: false }] }]) {
     const result = await collectGitHub(verify, async (operation) =>
-      operation.type === "compare" ? wrong : read(operation),
+      operation.type === "compare" && operation.oid === sha ? wrong : read(operation),
     );
     assert.equal(result.status, "partial");
     assert.equal(result.observations[0].fields?.overlap, null);
@@ -615,6 +616,7 @@ case "$4" in
       *number=8) printf '%s\\n' "$FIXTURE_ISSUE" ;;
       *) exit 1 ;;
     esac ;;
+  'repos/alpha/example/compare/${"b".repeat(40)}...${sha}?per_page=1&page=1') echo '{"ahead_by":0,"files":[]}' ;;
   'repos/alpha/example/compare/${sha}...release%2Fv2?per_page=1&page=1') echo '{"files":[{"filename":"src/example.ts"}]}' ;;
   *) exit 1 ;;
 esac
@@ -712,5 +714,9 @@ test("PR lag counts commits on the pinned destination missing from this PR head"
     });
   assert.equal((await collect(3)).observations[0].fields?.behindCommits, 3);
   assert.equal((await collect(0)).observations[0].fields?.behindCommits, 0);
-  assert.equal((await collect(null)).observations[0].fields?.behindCommits, undefined);
+  const missing = (await collect(null)).observations[0];
+  assert.equal(missing.fields?.behindCommits, undefined);
+  assert.equal(missing.status, "partial");
+  assert.equal(missing.change, "unknown");
+  assert.equal(missing.fingerprint, null);
 });

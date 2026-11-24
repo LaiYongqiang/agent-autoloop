@@ -430,10 +430,12 @@ function compareReader(read: GitHubRead) {
     if (files.length >= compareLimit) problems.push({ facet: "compare", reason: "truncated" });
     return pull.files.filter((file) => paths.has(file));
   }
-  async function lag(repo: string, pull: ReturnType<typeof pullFields>) {
+  async function lag(repo: string, pull: ReturnType<typeof pullFields>, problems: Problem[]) {
     const result = await compare(repo, pull.headOid, pull.baseOid);
     const count = result.value?.ahead_by;
-    return typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+    if (typeof count === "number" && Number.isSafeInteger(count) && count >= 0) return count;
+    problems.push({ facet: "behindCommits", reason: result.failure ?? "invalid-response" });
+    return undefined;
   }
   return { overlap, lag };
 }
@@ -622,7 +624,7 @@ async function enrichPull(
   const pull = pullFields(node, problems);
   const [overlap, behindCommits] =
     fields.state === "OPEN"
-      ? await Promise.all([compare.overlap(target.repo, pull, problems), compare.lag(target.repo, pull)])
+      ? await Promise.all([compare.overlap(target.repo, pull, problems), compare.lag(target.repo, pull, problems)])
       : [[], undefined];
   return {
     ...fields,
