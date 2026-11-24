@@ -21,6 +21,7 @@ export function replay(log: Fact[]): Snapshot {
       "due",
       "pauses",
       "limits",
+      "manual_operations",
     ].map((t) => [t, {}]),
   ) as Snapshot["tables"];
   const next: Record<string, number> = {};
