@@ -39,7 +39,8 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       if (url.pathname.endsWith('/pulls/7/files') && url.searchParams.get('page') === '1')
         return Response.json([{filename:'path.ts'}]);
       if (url.pathname.endsWith('/branches/main')) return Response.json({commit:{sha:'c'.repeat(40)}});
-      if (url.pathname.includes('/compare/')) return Response.json({files:[{filename:'path.ts'}],truncated:false});
+      if (url.pathname.endsWith('/compare/'+'a'.repeat(40)+'...'+'c'.repeat(40))) return Response.json({ahead_by:4});
+      if (url.pathname.endsWith('/compare/'+'b'.repeat(40)+'...'+'c'.repeat(40))) return Response.json({files:[{filename:'path.ts'}],truncated:false});
       return Response.json([]);
     };`,
   );
@@ -106,6 +107,7 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       .filter(({ facet }: { facet?: string }) => facet === "overlap");
     assert.equal(overlap.coverage, "complete");
     assert.deepEqual(overlap.paths, ["path.ts"]);
+    assert.equal(overlap.behindCommits, 4);
     assert.deepEqual(
       observed()
         .map(({ type }) => type)
@@ -126,7 +128,7 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       .split("\n")
       .map((line) => JSON.parse(line));
     assert.equal(calls.filter((path) => path.endsWith("/pulls/7")).length, 2);
-    assert.equal(calls.filter((path) => path.includes("/compare/")).length, 1);
+    assert.equal(calls.filter((path) => path.includes("/compare/")).length, 2);
     assert.equal(calls.filter((path) => path.endsWith("/user")).length, 3);
 
     const sweep = await source.event({
