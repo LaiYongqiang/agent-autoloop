@@ -155,9 +155,29 @@ export async function bridge(turn: Turn) {
       session = turn.resume;
       await goOn(init.agentCapabilities);
     } else {
-      const { sessionId } = await rpc("session/new", { cwd: turn.cwd, mcpServers: [] });
+      const created = await rpc("session/new", { cwd: turn.cwd, mcpServers: [] });
+      const { sessionId } = created;
       if (typeof sessionId !== "string" || !sessionId) throw new Error("ACP 没有返回会话编号");
       session = sessionId;
+      if (turn.model?.startsWith("acp::")) {
+        const modelId = turn.model.slice(5);
+        const modelOption = created.configOptions?.find(
+          (option: any) => option.category === "model" && option.type === "select",
+        );
+        if (created.models?.availableModels?.some((entry: any) => entry.modelId === modelId)) {
+          if (created.models.currentModelId !== modelId)
+            await rpc("session/set_model", { sessionId, modelId });
+        } else if (modelOption) {
+          const choices = modelOption.options?.flatMap((entry: any) => entry.options ?? [entry]);
+          if (!choices?.some((entry: any) => entry.value === modelId))
+            throw new Error("ACP 客户端没有提供所选模型");
+          if (modelOption.currentValue !== modelId) {
+            const applied = await rpc("session/set_config_option", { sessionId, configId: modelOption.id, value: modelId });
+            if (!applied?.configOptions?.some((option: any) => option.id === modelOption.id && option.currentValue === modelId))
+              throw new Error("ACP 客户端未确认所选模型");
+          }
+        } else throw new Error("ACP 客户端没有提供所选模型");
+      }
     }
     // Before the prompt goes: the agent can start on it at once, and this has to be there if the bridge is killed then.
     console.log(JSON.stringify({ session, started: true }));

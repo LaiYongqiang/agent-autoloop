@@ -5,6 +5,7 @@
 // The object is written once at the end, so a run that dies leaves no session id. It counts as started as soon as its
 // process is running; the one failure that may start a fresh session is a resume id ZCode doesn't know.
 import { execFileSync } from "node:child_process";
+import { basename } from "node:path";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, tail, type Adapter, type Reading, type Usage } from "../../worker/agents.ts";
 
@@ -51,6 +52,9 @@ function usageOf(value: any): Usage | undefined {
 export default {
   command: (turn) => [
     ...launch(turn.program ?? findProgram("zcode")),
+    ...(!turn.resume && turn.model?.includes("::") && basename(turn.program ?? "") === "zcode-headless.sh"
+      ? ["--autoloop-model", turn.model]
+      : []),
     "--mode",
     MODE[turn.access],
     "--surface",
