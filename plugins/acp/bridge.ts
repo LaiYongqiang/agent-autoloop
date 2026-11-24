@@ -165,15 +165,21 @@ export async function bridge(turn: Turn) {
           (option: any) => option.category === "model" && option.type === "select",
         );
         if (created.models?.availableModels?.some((entry: any) => entry.modelId === modelId)) {
-          if (created.models.currentModelId !== modelId)
-            await rpc("session/set_model", { sessionId, modelId });
+          if (created.models.currentModelId !== modelId) await rpc("session/set_model", { sessionId, modelId });
         } else if (modelOption) {
           const choices = modelOption.options?.flatMap((entry: any) => entry.options ?? [entry]);
-          if (!choices?.some((entry: any) => entry.value === modelId))
-            throw new Error("ACP 客户端没有提供所选模型");
+          if (!choices?.some((entry: any) => entry.value === modelId)) throw new Error("ACP 客户端没有提供所选模型");
           if (modelOption.currentValue !== modelId) {
-            const applied = await rpc("session/set_config_option", { sessionId, configId: modelOption.id, value: modelId });
-            if (!applied?.configOptions?.some((option: any) => option.id === modelOption.id && option.currentValue === modelId))
+            const applied = await rpc("session/set_config_option", {
+              sessionId,
+              configId: modelOption.id,
+              value: modelId,
+            });
+            if (
+              !applied?.configOptions?.some(
+                (option: any) => option.id === modelOption.id && option.currentValue === modelId,
+              )
+            )
               throw new Error("ACP 客户端未确认所选模型");
           }
         } else throw new Error("ACP 客户端没有提供所选模型");

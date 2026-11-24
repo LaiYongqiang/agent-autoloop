@@ -549,7 +549,10 @@ test("over ACP, an agent with no command line says what's missing", async () => 
 });
 
 test("ACP picks the configured model before prompting and refuses an unavailable model", async () => {
-  const agent = acpAgent(home, "model", `
+  const agent = acpAgent(
+    home,
+    "model",
+    `
 let configured = '';
 on['session/new'] = (m) => send({id:m.id,result:{sessionId:'agent-session',
   models:{currentModelId:'one',availableModels:[{modelId:'one'},{modelId:'two'}]},
@@ -559,11 +562,18 @@ on['session/prompt'] = (m) => {
   say(configured || 'wrong');
   send({id:m.id,result:{stopReason:'end_turn'}});
 };
-`);
+`,
+  );
   for (const model of ["two", "missing"]) {
     const child = spawn(process.execPath, [
       join(import.meta.dirname, "../plugins/acp/bridge.ts"),
-      JSON.stringify({ command: [process.execPath, agent], cwd: home, prompt: "go", access: "read", model: "acp::" + model }),
+      JSON.stringify({
+        command: [process.execPath, agent],
+        cwd: home,
+        prompt: "go",
+        access: "read",
+        model: "acp::" + model,
+      }),
     ]);
     let out = "";
     child.stdout.on("data", (chunk) => (out += chunk));
