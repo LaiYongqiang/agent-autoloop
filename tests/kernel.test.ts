@@ -520,3 +520,35 @@ test("a stale writer receives a conflict and cannot change the committed view", 
     db.close();
   }
 });
+
+test("a manual receipt survives restart and full replay even if the rule was removed", async () => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempDisposableSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { commit, openView } = await import("../kernel/store.ts");
+  using directory = mkdtempDisposableSync(join(tmpdir(), "hub-manual-receipt-"));
+  const file = join(directory.path, "hub.sqlite");
+  const input = { type: "runRule", args: ["巡检", "owner", { operationId: "one" }] };
+  let receipt;
+  {
+    using db = new DatabaseSync(file);
+    let view = openView(db, "first");
+    const act = (type: string, args: unknown[]) => {
+      const result = decide(view, { type, args }, 1_000, environment);
+      view = commit(db, view, () => result.facts);
+      return result.value;
+    };
+    act("rules", [rules]);
+    receipt = act(input.type, input.args);
+    act("rules", [{ ...rules, rules: rules.rules.filter((rule) => rule.name !== "巡检") }]);
+  }
+  for (const format of ["first", "rebuild"]) {
+    using db = new DatabaseSync(file);
+    const view = openView(db, format);
+    const retried = decide(view, input, 2_000, environment);
+    assert.deepEqual(retried.value, receipt);
+    assert.deepEqual(retried.facts, []);
+    assert.equal(rows(view, "events").length, 1);
+  }
+});

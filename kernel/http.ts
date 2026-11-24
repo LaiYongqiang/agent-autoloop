@@ -214,7 +214,7 @@ async function cardAction(call: Call, id: number, action: string) {
 const CONTROL_FIELDS: Record<string, string[]> = {
   pause: ["reason", "until"],
   resume: [],
-  run: ["subject", "reason"],
+  run: ["subject", "reason", "operationId"],
   replay: ["since"],
 };
 const CONTROL_INPUTS: Record<string, string> = {

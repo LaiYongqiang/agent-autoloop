@@ -218,3 +218,17 @@ test("the command line says a pause holds nothing back, lists what it skipped on
   assert.equal(done.status, 1);
   assert.match(done.stderr, /--since/);
 });
+
+test("concurrent manual retries return one receipt and changed parameters conflict", async () => {
+  const path = rule("巡检", "run");
+  const body = { operationId: "http-retry-1", subject: "one", reason: "verify" };
+  const [first, replay] = await Promise.all([post(path, body), post(path, body)]);
+  assert.equal(first.status, 200);
+  assert.deepEqual(replay, first);
+  assert.equal((await post(path, { ...body, subject: "two" })).status, 409);
+  assert.equal((await post(path, { ...body, reason: "different" })).status, 409);
+  assert.equal((await post(path, { ...body, operationId: "" })).status, 400);
+  const separate = await post(rule("意见", "run"), body);
+  assert.equal(separate.status, 200);
+  assert.notEqual(separate.json.event, first.json.event);
+});

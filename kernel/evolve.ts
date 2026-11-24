@@ -15,6 +15,7 @@ export const TABLES = [
   "due",
   "pauses",
   "limits",
+  "manual_operations",
 ] as const;
 export type Table = (typeof TABLES)[number];
 export type Change = { table: Table; key: string; row: Row | null };
