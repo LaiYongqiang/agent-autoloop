@@ -572,3 +572,31 @@ test("PR lag uses head to current target and requires an explicit comparison tot
   assert.equal(await check({ total_commits: 0 }), 0);
   assert.equal(await check({ commits: [{}], truncated: true }), undefined);
 });
+
+test("GitCode's truncated compare counts a closed target parent graph, never a partial page", async () => {
+  const parent = "d".repeat(40);
+  const side = "e".repeat(40);
+  const mergeBase = "f".repeat(40);
+  const commit = (sha: string, ...parents: string[]) => ({ sha, parents: parents.map((sha) => ({ sha })) });
+  const check = async (commits: unknown[], ancestor = mergeBase) => {
+    const events = await verify("pr", (path, params) => {
+      if (path === "/pulls/7") return pull;
+      if (path === "/pulls/7/files") return params.get("page") === "1" ? [{ filename: "one.ts" }] : [];
+      if (path === "/branches/release%2Fnext") return { commit: { sha: tip } };
+      if (path === `/compare/${base}...${tip}`) return { files: [], truncated: false };
+      if (path === `/compare/${head}...${tip}`)
+        return { base_commit: { sha: head }, merge_base_commit: { sha: ancestor }, commits: [{}], truncated: true };
+      if (path === "/commits") {
+        assert.equal(params.get("sha"), tip);
+        return commits;
+      }
+      return [];
+    });
+    return facet(events, "overlap")[0].behindCommits;
+  };
+  const graph = [commit(tip, side, parent), commit(side, parent), commit(parent, mergeBase)];
+  assert.equal(await check(graph), 3);
+  assert.equal(await check(graph.slice(0, 2)), undefined);
+  assert.equal(await check([commit(tip, parent), commit(parent, tip)]), undefined);
+  assert.equal(await check([], tip), 0);
+});

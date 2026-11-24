@@ -57,14 +57,48 @@ async function comparePaths(read: Read, root: string, baseSha: string, targetSha
   return { paths, reason: result.truncated === true ? "compare_truncated" : "compare_coverage_unknown" };
 }
 
+// A bounded log can prove the whole target-side graph even when the comparison's file diff is truncated.
+// Every ancestry path must reach the reported merge base. An older side branch or a missing page stays unknown.
+function targetOnlyCount(log: unknown, targetSha: string, mergeBase: string) {
+  if (!Array.isArray(log) || log.length > 100) return undefined;
+  const graph = new Map<string, string[]>();
+  for (const item of log) {
+    const row = record(item);
+    const sha = commitSha(row.sha);
+    if (!sha || graph.has(sha) || !Array.isArray(row.parents)) return undefined;
+    const parents = row.parents.map((parent) => commitSha(record(parent).sha));
+    if (!parents.every((parent): parent is string => parent !== null)) return undefined;
+    graph.set(sha, parents);
+  }
+  const counted = new Set<string>();
+  const visiting = new Set<string>();
+  function complete(sha: string): boolean {
+    if (sha === mergeBase || counted.has(sha)) return true;
+    const parents = graph.get(sha);
+    if (!parents?.length || visiting.has(sha)) return false;
+    visiting.add(sha);
+    if (!parents.every(complete)) return false;
+    visiting.delete(sha);
+    counted.add(sha);
+    return true;
+  }
+  return complete(targetSha) ? counted.size : undefined;
+}
+
 async function lag(read: Read, root: string, headSha: string, targetSha: string) {
   const reply = await read(`${root}/compare/${headSha}...${targetSha}`);
   if ("reason" in reply) return undefined;
   const result = record(reply.value);
   // The returned commit list may be only one page, even when all file paths fit.
-  return [result.ahead_by, result.total_commits].find(
+  const count = [result.ahead_by, result.total_commits].find(
     (value): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0,
   );
+  if (count !== undefined) return count;
+  const mergeBase = commitSha(record(result.merge_base_commit).sha);
+  if (!mergeBase || commitSha(record(result.base_commit).sha) !== headSha) return undefined;
+  if (mergeBase === targetSha) return 0;
+  const log = await read(`${root}/commits`, { sha: targetSha, page: "1", per_page: "100" });
+  return "value" in log ? targetOnlyCount(log.value, targetSha, mergeBase) : undefined;
 }
 
 async function overlapEvidence(

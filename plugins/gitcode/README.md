@@ -14,6 +14,8 @@ flowchart LR
   Hub --> Reader[请求方读回结果／消费者投影]
 ```
 
+开放 PR 的 `overlap.behindCommits` 表示目标分支中尚未进入 PR head 的提交数。采集使用固定 SHA。比较未给总数时，最多再读目标提交的一页父链（100 项）。所有路径都能走到比较返回的共同祖先才记录去重计数；缺页、图不完整或平台错误时省略字段。[比较接口](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-compare-base-head/) · [提交列表](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-commits/)
+
 ## 能力全景
 
 | 能力 | 交付范围 |
