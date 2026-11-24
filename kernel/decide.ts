@@ -245,12 +245,13 @@ function recordEvent(
   }).id;
 }
 
-type Binding = { rule: string; digest: string };
+type Binding = { rule: string; digest: string; receiptOnly?: true };
 
 function sourceEvent(draft: Draft, source: string, given: Row) {
   if (!given || typeof given !== "object" || !("expectedRule" in given || "expectedBindingDigest" in given))
     return ingest(draft, source, given, true);
-  const { expectedRule, expectedBindingDigest, ...event } = given;
+  const { expectedRule, expectedBindingDigest, receiptOnly, ...event } = given;
+  if (receiptOnly !== undefined && receiptOnly !== true) throw new InputError("receiptOnly 只能设为 true");
   if (
     typeof expectedRule !== "string" ||
     !expectedRule ||
@@ -258,7 +259,7 @@ function sourceEvent(draft: Draft, source: string, given: Row) {
     !/^[0-9a-f]{64}$/.test(expectedBindingDigest)
   )
     throw new InputError("需提供规则名和完整的绑定摘要");
-  return ingest(draft, source, event, true, { rule: expectedRule, digest: expectedBindingDigest });
+  return ingest(draft, source, event, true, { rule: expectedRule, digest: expectedBindingDigest, receiptOnly });
 }
 
 function ingest(draft: Draft, source: string, given: unknown, sent = false, binding?: Binding) {
@@ -275,6 +276,7 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false, bind
       throw new Conflict("同一事件 ID 已用于不同的请求");
     return { event: existing.id, duplicate: true, ...routingOf(existing) };
   }
+  if (binding?.receiptOnly) throw new NotFound("没有这条事件");
   const tooDeep = event.hops > MAX_HOPS;
   const takes = (rule: Rule) =>
     eventRule(rule) && rule.when.source === source && typeMatches(rule.when.types, event.type);

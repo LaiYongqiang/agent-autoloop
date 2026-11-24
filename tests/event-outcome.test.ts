@@ -206,11 +206,12 @@ test("the owner's binding digest guards the source request on the ordinary event
       body: JSON.stringify(payload),
     });
   assert.equal((await post({ ...body, expectedBindingDigest: "0".repeat(64) })).status, 409);
+  assert.equal((await post({ ...body, receiptOnly: true })).status, 404);
   const accepted = await post(body);
   assert.equal(accepted.status, 200);
   const ack = await accepted.json();
   assert.deepEqual(ack.routed, ["意见"]);
-  const duplicate = await (await post(body)).json();
+  const duplicate = await (await post({ ...body, receiptOnly: true })).json();
   assert.equal(duplicate.duplicate, true);
   assert.equal(duplicate.event, ack.event);
   assert.equal((await outcome(ack.event)).json.runs.length, 1);

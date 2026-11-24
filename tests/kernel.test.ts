@@ -586,6 +586,8 @@ test("guarded source events require one active unchanged binding, including thro
     expectedBindingDigest: expected,
   };
   const send = (event: object) => act("ingest", "app", event);
+  assert.throws(() => send({ ...payload, receiptOnly: true }), /没有这条事件/);
+  assert.equal(rows(state(), "events").length, 0);
   const altered = structuredClone(rules);
   altered.agents.a1.model = "changed-model";
   act("rules", altered);
@@ -604,7 +606,7 @@ test("guarded source events require one active unchanged binding, including thro
   const held = act("claimNext", "w1", "guarded-claim");
   act("rules", altered);
   send({ id: "plain", type: "feedback.new", subject: "#1" });
-  const duplicate = send(payload);
+  const duplicate = send({ ...payload, receiptOnly: true });
   assert.equal(duplicate.duplicate, true);
   assert.equal(duplicate.event, accepted.event);
   act("finish", held.run, held.token, { outcome: "failed", error: "retry" });
