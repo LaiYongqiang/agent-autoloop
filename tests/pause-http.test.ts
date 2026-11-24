@@ -228,6 +228,11 @@ test("concurrent manual retries return one receipt and changed parameters confli
   assert.equal((await post(path, { ...body, subject: "two" })).status, 409);
   assert.equal((await post(path, { ...body, reason: "different" })).status, 409);
   assert.equal((await post(path, { ...body, operationId: "" })).status, 400);
+  assert.equal((await post(path, { ...body, requireCron: true })).status, 409);
+  const cronOnly = { ...body, operationId: "cron-only", requireCron: true };
+  assert.equal((await post(rule("意见", "run"), cronOnly)).status, 409);
+  assert.equal((await post(path, cronOnly)).status, 200);
+  assert.equal((await post(path, { ...body, operationId: "bad", requireCron: "true" })).status, 400);
   const separate = await post(rule("意见", "run"), body);
   assert.equal(separate.status, 200);
   assert.notEqual(separate.json.event, first.json.event);

@@ -529,7 +529,7 @@ test("a manual receipt survives restart and full replay even if the rule was rem
   const { commit, openView } = await import("../kernel/store.ts");
   using directory = mkdtempDisposableSync(join(tmpdir(), "hub-manual-receipt-"));
   const file = join(directory.path, "hub.sqlite");
-  const input = { type: "runRule", args: ["巡检", "owner", { operationId: "one" }] };
+  const input = { type: "runRule", args: ["巡检", "owner", { operationId: "one", requireCron: true }] };
   let receipt;
   {
     using db = new DatabaseSync(file);

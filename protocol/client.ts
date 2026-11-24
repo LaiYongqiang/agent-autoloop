@@ -64,7 +64,7 @@ export function hubClient(url: string, key: string) {
     pause: (rule: string, body: { reason?: string; until?: string } = {}) =>
       call("POST", `/v1/rules/${encodeURIComponent(rule)}/pause`, { body }),
     resume: (rule: string) => call("POST", `/v1/rules/${encodeURIComponent(rule)}/resume`, { body: {} }),
-    run: (rule: string, body: { subject?: string; reason?: string; operationId?: string } = {}) =>
+    run: (rule: string, body: { subject?: string; reason?: string; operationId?: string; requireCron?: true } = {}) =>
       call("POST", `/v1/rules/${encodeURIComponent(rule)}/run`, { body }),
     replay: (rule: string, body: { since: string }) =>
       call("POST", `/v1/rules/${encodeURIComponent(rule)}/replay`, { body }),

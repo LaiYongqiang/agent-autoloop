@@ -768,7 +768,8 @@ const CONTROL = {
   },
   /** One run now, through the usual queue, from an event of its own that says the owner asked for it. */
   runRule(draft: Draft, name: string, by: string, given: Row) {
-    const { subject = "", reason = "", operationId } = given ?? {};
+    const { subject = "", reason = "", operationId, requireCron } = given ?? {};
+    if (requireCron !== undefined && requireCron !== true) throw new InputError("requireCron 只能设为 true");
     let key: string | undefined;
     if (operationId !== undefined) {
       if (typeof operationId !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(operationId))
@@ -776,12 +777,13 @@ const CONTROL = {
       key = JSON.stringify([name, operationId]);
       const saved = draft.view.get("manual_operations", key);
       if (saved) {
-        if (saved.subject !== subject || saved.reason !== reason)
+        if (saved.subject !== subject || saved.reason !== reason || saved.requireCron !== requireCron)
           throw new Conflict("同一 operationId 已用于不同的手动运行请求");
         return { event: saved.event, run: saved.run };
       }
     }
     const rule = knownRule(draft, name);
+    if (requireCron && eventRule(rule)) throw new Conflict("这条规则没有定时触发");
     if (typeof reason !== "string" || [...reason].length > PAUSE_REASON) {
       throw new InputError(`说明要是 ${PAUSE_REASON} 字以内的文字`);
     }
@@ -800,7 +802,7 @@ const CONTROL = {
     // Waiting out a retry's backoff wouldn't be now: the owner asking is the go-ahead.
     put(draft, "runs", run, { manual: 1, manual_probe: 1, not_before: draft.at });
     const receipt = { event: eventId, run };
-    if (key) set(draft, "manual_operations", key, { ...receipt, subject, reason });
+    if (key) set(draft, "manual_operations", key, { ...receipt, subject, reason, ...(requireCron && { requireCron }) });
     return receipt;
   },
 };
