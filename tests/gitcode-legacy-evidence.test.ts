@@ -566,6 +566,7 @@ test("PR lag uses head to current target and requires an explicit comparison tot
     });
     const [overlap] = facet(events, "overlap");
     assert.equal(overlap.coverage, "complete");
+    assert.equal(overlap.lagVerified, overlap.behindCommits === undefined ? undefined : true);
     return overlap.behindCommits;
   };
   assert.equal(await check({ ahead_by: 3, commits: [{}], truncated: true }), 3);
@@ -592,7 +593,9 @@ test("GitCode's truncated compare counts a closed target parent graph, never a p
       }
       return [];
     });
-    return facet(events, "overlap")[0].behindCommits;
+    const [overlap] = facet(events, "overlap");
+    assert.equal(overlap.lagVerified, overlap.behindCommits === undefined ? undefined : true);
+    return overlap.behindCommits;
   };
   const graph = [commit(tip, side, parent), commit(side, parent), commit(parent, mergeBase)];
   assert.equal(await check(graph), 3);

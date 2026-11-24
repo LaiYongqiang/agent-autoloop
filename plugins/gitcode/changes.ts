@@ -124,7 +124,7 @@ async function overlapEvidence(
   return {
     paths: common,
     targetSha,
-    ...(behindCommits !== undefined && { behindCommits }),
+    ...(behindCommits !== undefined && { behindCommits, lagVerified: true }),
     coverage: compared.reason ? "partial" : "complete",
     reason: compared.reason || undefined,
   };

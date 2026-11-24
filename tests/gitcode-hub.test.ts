@@ -107,7 +107,7 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       .filter(({ facet }: { facet?: string }) => facet === "overlap");
     assert.equal(overlap.coverage, "complete");
     assert.deepEqual(overlap.paths, ["path.ts"]);
-    assert.equal(overlap.behindCommits, 4);
+    assert.deepEqual([overlap.behindCommits, overlap.lagVerified], [4, true]);
     assert.deepEqual(
       observed()
         .map(({ type }) => type)
