@@ -720,3 +720,24 @@ test("PR lag counts commits on the pinned destination missing from this PR head"
   assert.equal(missing.change, "unknown");
   assert.equal(missing.fingerprint, null);
 });
+
+test("a retained fingerprint gains lag evidence without reporting a platform change until lag moves", async () => {
+  const collect = (count: number, previous?: Record<string, string>) =>
+    collectGitHub({ ...verify, previous }, async (operation) =>
+      operation.type === "compare" && operation.oid === "b".repeat(40) ? { ahead_by: count } : read(operation),
+    );
+  const [first] = (await collect(3)).observations;
+  const { createHash } = await import("node:crypto");
+  const legacy = createHash("sha256")
+    .update(
+      JSON.stringify([first.key, first.fields], (key, value) =>
+        key === "behindCommits" || key === "updatedAt" ? undefined : value,
+      ),
+    )
+    .digest("hex");
+  const [upgraded] = (await collect(3, { [first.key]: legacy })).observations;
+  assert.equal(upgraded.change, "unchanged");
+  assert.notEqual(upgraded.fingerprint, legacy);
+  const [moved] = (await collect(4, { [first.key]: upgraded.fingerprint! })).observations;
+  assert.equal(moved.change, "changed");
+});

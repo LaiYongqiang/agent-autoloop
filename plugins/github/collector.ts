@@ -637,14 +637,20 @@ async function enrichPull(
 
 function finishObservation(observation: Observation, previous: string | null | undefined): Observation {
   if (observation.problems.length) return { ...observation, status: "partial" };
-  const fingerprint = createHash("sha256")
-    .update(
-      JSON.stringify([observation.key, observation.fields], (field, value) =>
-        field === "updatedAt" ? undefined : value,
-      ),
-    )
-    .digest("hex");
-  const change = !previous ? "baseline" : previous === fingerprint ? "unchanged" : "changed";
+  const digest = (legacy: boolean) =>
+    createHash("sha256")
+      .update(
+        JSON.stringify([observation.key, observation.fields], (field, value) =>
+          field === "updatedAt" || (legacy && field === "behindCommits") ? undefined : value,
+        ),
+      )
+      .digest("hex");
+  const fingerprint = digest(false);
+  // The first complete observation after an upgrade adds lag to an otherwise unchanged legacy fingerprint.
+  const unchanged =
+    previous === fingerprint ||
+    (previous && observation.fields?.behindCommits !== undefined && previous === digest(true));
+  const change = !previous ? "baseline" : unchanged ? "unchanged" : "changed";
   return { ...observation, status: "complete", change, fingerprint };
 }
 
