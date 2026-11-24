@@ -552,7 +552,8 @@ test("ACP picks the configured model before prompting and refuses an unavailable
   const agent = acpAgent(home, "model", `
 let configured = '';
 on['session/new'] = (m) => send({id:m.id,result:{sessionId:'agent-session',
-  models:{currentModelId:'one',availableModels:[{modelId:'one'},{modelId:'two'}]}}});
+  models:{currentModelId:'one',availableModels:[{modelId:'one'},{modelId:'two'}]},
+  configOptions:[{id:'model',type:'select',category:'model',currentValue:'base',options:[{value:'base'}]}]}});
 on['session/set_model'] = (m) => { configured = m.params.modelId; send({id:m.id,result:{}}); };
 on['session/prompt'] = (m) => {
   say(configured || 'wrong');
