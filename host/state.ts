@@ -5,7 +5,7 @@ import { describeCron, dayStart, nextRun, parseCron } from "../kernel/cron.ts";
 import { SEEN_EVERY } from "../kernel/due.ts";
 import { iso, type Row } from "../kernel/evolve.ts";
 import { quotaProbe, type cardView } from "../kernel/query.ts";
-import { cronOf, eventRule, SCHEDULE, type Rules } from "../kernel/rules.ts";
+import { bindingDigest, cronOf, eventRule, SCHEDULE, type Rules } from "../kernel/rules.ts";
 
 /** The columns of the read-only SQL views over the projections, which the queries here read. */
 const VIEWS = {
@@ -242,6 +242,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     }),
     lines: rules.rules.map((rule) => ({
       id: rule.name,
+      bindingDigest: bindingDigest(rule, rules.agents[rule.to]),
       name: rule.name,
       group: rule.group,
       tags: rule.tags ?? [],

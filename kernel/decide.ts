@@ -22,7 +22,7 @@ import {
   workerOf,
   workers,
 } from "./query.ts";
-import { cronOf, eventRule, ruleOf, SCHEDULE, typeMatches, type Rule, type Rules } from "./rules.ts";
+import { bindingDigest, cronOf, eventRule, ruleOf, SCHEDULE, typeMatches, type Rule, type Rules } from "./rules.ts";
 import {
   addUsage,
   ANSWER_BY,
@@ -193,12 +193,22 @@ const notify = (draft: Draft, key: string, title: string, text: string, extra: R
   createCard(draft, { key, kind: "notice", title, text, ...extra });
 
 /** A queued run of this rule and thread takes the event, so what comes in while it waits is handled together. */
-function enqueue(draft: Draft, rule: Rule, event: number, lane: string, resume?: string | null) {
+function enqueue(draft: Draft, rule: Rule, event: number, lane: string, resume?: string | null, binding?: string) {
   const rulesVersion = draft.view.get("config", "rules")!.version;
   const stamps = { not_before: draft.at, created_at: draft.at, rules_version: rulesVersion };
   const run =
-    rows(draft.view, "runs", { rule: rule.name, lane, state: "queued" })[0] ??
-    add(draft, "runs", { rule: rule.name, agent: rule.to, grp: rule.group, lane, state: "queued", ...stamps });
+    rows(draft.view, "runs", { rule: rule.name, lane, state: "queued" }).find(
+      (run) => run.binding_digest === binding,
+    ) ??
+    add(draft, "runs", {
+      rule: rule.name,
+      agent: rule.to,
+      grp: rule.group,
+      lane,
+      state: "queued",
+      ...(binding && { binding_digest: binding }),
+      ...stamps,
+    });
   put(draft, "run_events", `${run.id}:${event}`, { run_id: run.id, event_id: event });
   if (resume) put(draft, "runs", run.id, { resume });
   return run.id as number;
@@ -235,10 +245,34 @@ function recordEvent(
   }).id;
 }
 
-function ingest(draft: Draft, source: string, given: unknown, sent = false) {
+type Binding = { rule: string; digest: string };
+
+function sourceEvent(draft: Draft, source: string, given: Row) {
+  if (!given || typeof given !== "object" || !("expectedRule" in given || "expectedBindingDigest" in given))
+    return ingest(draft, source, given, true);
+  const { expectedRule, expectedBindingDigest, ...event } = given;
+  if (
+    typeof expectedRule !== "string" ||
+    !expectedRule ||
+    typeof expectedBindingDigest !== "string" ||
+    !/^[0-9a-f]{64}$/.test(expectedBindingDigest)
+  )
+    throw new InputError("需提供规则名和完整的绑定摘要");
+  return ingest(draft, source, event, true, { rule: expectedRule, digest: expectedBindingDigest });
+}
+
+function ingest(draft: Draft, source: string, given: unknown, sent = false, binding?: Binding) {
   const event = parseEvent(given);
   const existing = rows(draft.view, "events", { source, key: event.id })[0];
   if (existing) {
+    if (
+      binding &&
+      (existing.sent !== 1 ||
+        existing.binding_digest !== binding.digest ||
+        routingOf(existing).routed[0] !== binding.rule ||
+        (["type", "subject", "summary", "detail", "link", "hops"] as const).some((key) => existing[key] !== event[key]))
+    )
+      throw new Conflict("同一事件 ID 已用于不同的请求");
     return { event: existing.id, duplicate: true, ...routingOf(existing) };
   }
   const tooDeep = event.hops > MAX_HOPS;
@@ -247,21 +281,30 @@ function ingest(draft: Draft, source: string, given: unknown, sent = false) {
   const matched = tooDeep ? [] : draft.rules.rules.filter(takes);
   // A paused rule doesn't take the event, and nothing is kept back for it: the event is recorded as skipped for it.
   const isPaused = (rule: Rule) => !!pauseOf(draft.view, rule, draft.now);
-  const paused = matched.filter(isPaused).map((rule) => rule.name);
   const taking = matched.filter((rule) => !isPaused(rule));
+  if (
+    binding &&
+    (taking.length !== 1 ||
+      taking[0].name !== binding.rule ||
+      bindingDigest(taking[0], draft.rules.agents[taking[0].to]) !== binding.digest)
+  )
+    throw new Conflict("已核对的路由或执行绑定已变化");
+  // Paused alternatives were never authorized by a guarded sender, including a later replay.
+  const paused = binding ? [] : matched.filter(isPaused).map((rule) => rule.name);
   const id = recordEvent(
     draft,
     source,
     event,
-    matched.map((rule) => rule.name),
+    (binding ? taking : matched).map((rule) => rule.name),
     paused,
     sent,
   );
+  if (binding) put(draft, "events", id, { binding_digest: binding.digest });
   if (tooDeep) {
     const words = `同一条处理链已超过 ${MAX_HOPS} 层，后续事件已记录，没有继续派发。`;
     notify(draft, `hops:${source}:${event.id}`, "事件循环已停止", words, { once: true });
   }
-  for (const rule of taking) enqueue(draft, rule, id, rule.parallel ? event.subject : "");
+  for (const rule of taking) enqueue(draft, rule, id, rule.parallel ? event.subject : "", undefined, binding?.digest);
   return { event: id, duplicate: false, routed: taking.map((rule) => rule.name), paused };
 }
 
@@ -321,7 +364,7 @@ function claimNext(draft: Draft, worker: string, claim: string) {
   const claimed = runs.filter((run) => run.state === "claimed");
   const groupLimit = (group: string) => draft.rules.rules.find((rule) => rule.group === group)?.parallel ?? 1;
   const claimable = (run: Row) => {
-    if (run.state !== "queued") return false;
+    if (run.state !== "queued" || stopChangedBinding(draft, run, draft.rules)) return false;
     const rule = ruleNamed(draft, run.rule);
     // What was queued before a pause, or an answer that came in during one, waits for the resume.
     if (!rule || !agents.includes(rule.to) || pauseOf(draft.view, rule, draft.now)) return false;
@@ -365,6 +408,14 @@ function stopRun(draft: Draft, run: Row, why: string, summary: string, words: st
   clearFiredTimers(draft, run);
   closeStopped(draft, run.id, summary);
   notify(draft, `run:${run.id}:${why}`, run.rule, words, threadOf(run));
+}
+
+function stopChangedBinding(draft: Draft, run: Row, rules: Rules) {
+  if (!run.binding_digest) return false;
+  const rule = ruleOf(rules, run.rule);
+  if (rule && bindingDigest(rule, rules.agents[rule.to]) === run.binding_digest) return false;
+  stopRun(draft, run, "binding-changed", "原执行绑定已变化，不再派发", "已核对的执行绑定已变化，请重新确认后再触发。");
+  return true;
 }
 
 const ruleGone = (rule: string, what = "排着的这一轮"): [string, string] => [
@@ -412,6 +463,10 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   }
   for (const notice of result.notice ?? []) cardFromReceipt(draft, run, "notice", notice);
   const failure = { attempts, error, manual_probe: 0, ...unclaimed };
+  if (run.binding_digest) {
+    put(draft, "runs", id, failure);
+    if (stopChangedBinding(draft, run, draft.rules)) return rejected;
+  }
   if (!ruleNamed(draft, run.rule)) {
     put(draft, "runs", id, failure);
     stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
@@ -427,7 +482,7 @@ function retryLater(draft: Draft, run: Row, result: Result) {
   }
   put(draft, "runs", id, { state: "queued", not_before: iso(notBefore), ...failure });
   const waiting = rows(draft.view, "runs", { rule: run.rule, lane: run.lane, state: "queued" });
-  for (const other of waiting.filter((other) => other.id !== id)) {
+  for (const other of waiting.filter((other) => other.id !== id && other.binding_digest === run.binding_digest)) {
     for (const link of rows(draft.view, "run_events", { run_id: other.id })) {
       put(draft, "run_events", `${id}:${link.event_id}`, { run_id: id, event_id: link.event_id });
       set(draft, "run_events", `${other.id}:${link.event_id}`, null);
@@ -817,6 +872,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
       for (const schedule of rows(draft.view, "schedules")) put(draft, "schedules", schedule.rule, { cron: null });
     }
     for (const run of rows(draft.view, "runs", { state: "queued" })) {
+      if (stopChangedBinding(draft, run, rules)) continue;
       if (ruleOf(rules, run.rule)) assignQueued(draft, run);
       else stopRun(draft, run, "rule-gone", ...ruleGone(run.rule));
     }
@@ -838,7 +894,7 @@ const HANDLERS: Record<string, (draft: Draft, ...args: any[]) => unknown> = {
     set(draft, "keys", `${kind}:${name}`, null);
     return true;
   },
-  ingest: (draft, source, given) => ingest(draft, source, given, true),
+  ingest: sourceEvent,
   createCard,
   /** A task elsewhere asks you; your answer goes on like a round of a rule, where its cwd says. */
   ask(draft, name, given) {

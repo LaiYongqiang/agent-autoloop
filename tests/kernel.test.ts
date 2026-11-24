@@ -552,3 +552,71 @@ test("a manual receipt survives restart and full replay even if the rule was rem
     assert.equal(rows(view, "events").length, 1);
   }
 });
+
+test("guarded source events require one active unchanged binding, including through retries and reload", async () => {
+  const { createHash } = await import("node:crypto");
+  const { expected, act, state } = (() => {
+    let view = seeded();
+    const act = (type: string, ...args: unknown[]) => {
+      const decision = decide(view, { type, args }, 1000, environment);
+      view = evolve(view, decision.facts);
+      return decision.value;
+    };
+    const rule = rules.rules.find((r) => r.name === "意见")!;
+    const canonical = (value: any): any =>
+      Array.isArray(value)
+        ? value.map(canonical)
+        : value && typeof value === "object"
+          ? Object.fromEntries(
+              Object.keys(value)
+                .sort()
+                .map((k) => [k, canonical(value[k])]),
+            )
+          : value;
+    const expected = createHash("sha256")
+      .update(JSON.stringify(canonical({ rule, agent: rules.agents[rule.to] })))
+      .digest("hex");
+    return { expected, act, state: () => view };
+  })();
+  const payload = {
+    id: "guarded",
+    type: "feedback.new",
+    subject: "#1",
+    expectedRule: "意见",
+    expectedBindingDigest: expected,
+  };
+  const send = (event: object) => act("ingest", "app", event);
+  const altered = structuredClone(rules);
+  altered.agents.a1.model = "changed-model";
+  act("rules", altered);
+  assert.throws(() => send(payload), /绑定|路由/);
+  assert.equal(rows(state(), "events").length, 0);
+  const overlap = structuredClone(rules);
+  overlap.rules.push({ ...overlap.rules[0], name: "other" });
+  act("rules", overlap);
+  assert.throws(() => send(payload), /绑定|路由/);
+  assert.equal(rows(state(), "runs").length, 0);
+  act("pauseRule", "other", "owner", {});
+  const accepted = send(payload);
+  assert.deepEqual(accepted.routed, ["意见"]);
+  assert.deepEqual(accepted.paused, []);
+  assert.throws(() => send({ ...payload, subject: "other" }), /不同/);
+  const held = act("claimNext", "w1", "guarded-claim");
+  act("rules", altered);
+  send({ id: "plain", type: "feedback.new", subject: "#1" });
+  const duplicate = send(payload);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.event, accepted.event);
+  act("finish", held.run, held.token, { outcome: "failed", error: "retry" });
+  assert.equal(state().get("runs", held.run)?.state, "cancelled");
+  const next = act("claimNext", "w1", "normal-claim");
+  assert.deepEqual(
+    next.context.events.map((event: any) => event.id),
+    ["plain"],
+  );
+  act("rules", rules);
+  const queued = send({ ...payload, id: "queued" });
+  act("rules", altered);
+  const [link] = rows(state(), "run_events", { event_id: queued.event });
+  assert.equal(state().get("runs", link.run_id)?.state, "cancelled");
+});

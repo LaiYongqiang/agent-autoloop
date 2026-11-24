@@ -1,5 +1,7 @@
 // What the kernel reads in rules: their shape and which events a rule takes. The rules file is checked before it gets
 // here, in protocol/rules.ts.
+import { createHash } from "node:crypto";
+
 export type Access = "read" | "edit" | "full";
 export type Source = { name: string; adapter?: string };
 type AgentOptions = {
@@ -73,4 +75,18 @@ export function ruleOf(rules: Rules, name: string): Rule | undefined {
   const { source, to, cwd, skill, prompt } = task;
   // No event type matches none: nothing that comes in starts it.
   return { name, when: { source, types: [] }, to, cwd, skill, prompt, group: name, tell: "needed" };
+}
+
+/** The configured binding an owner checked, including the model, access, prompt and working directory. */
+export function bindingDigest(rule: Rule, agent: Agent) {
+  const canonical = JSON.stringify({ rule, agent }, (_key, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.keys(value)
+            .sort()
+            .map((key) => [key, value[key]]),
+        )
+      : value,
+  );
+  return createHash("sha256").update(canonical).digest("hex");
 }

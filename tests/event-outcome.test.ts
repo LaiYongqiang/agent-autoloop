@@ -193,3 +193,25 @@ test("a run that also took another source's event keeps its summary and events t
     assert.deepEqual([run.run, run.state, run.summary, run.events], [job.run, "done", null, null]);
   }
 });
+
+test("the owner's binding digest guards the source request on the ordinary events endpoint", async () => {
+  const response = await fetch(`${base}/v1/state`, { headers: { authorization: `Bearer ${keys.owner}` } });
+  const binding = (await response.json()).lines.find((line: { id: string }) => line.id === "意见").bindingDigest;
+  assert.match(binding, /^[a-f0-9]{64}$/);
+  const body = { id: "guard-http", type: "feedback.new", expectedRule: "意见", expectedBindingDigest: binding };
+  const post = (payload: object) =>
+    fetch(`${base}/v1/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${keys.app}`, "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  assert.equal((await post({ ...body, expectedBindingDigest: "0".repeat(64) })).status, 409);
+  const accepted = await post(body);
+  assert.equal(accepted.status, 200);
+  const ack = await accepted.json();
+  assert.deepEqual(ack.routed, ["意见"]);
+  const duplicate = await (await post(body)).json();
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.event, ack.event);
+  assert.equal((await outcome(ack.event)).json.runs.length, 1);
+});
