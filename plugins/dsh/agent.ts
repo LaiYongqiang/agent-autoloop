@@ -5,6 +5,7 @@
 // otherwise, so they're given every time; nobody is there to approve anything, so a call that needs it is refused rather than
 // left waiting. It has no desktop session to open.
 import { execFileSync } from "node:child_process";
+import { basename } from "node:path";
 import { commandLine } from "../../host/command.ts";
 import { findProgram, tail, type Adapter, type Reading, type Usage } from "../../worker/agents.ts";
 import { addUsage } from "../../protocol/validate.ts";
@@ -35,6 +36,9 @@ export default {
   command: (turn) => [
     turn.program ?? findProgram("dsh"),
     "headless",
+    ...(!turn.resume && turn.model?.includes("::") && basename(turn.program ?? "") === "dsh-desktop-model.sh"
+      ? ["--autoloop-model", turn.model]
+      : []),
     "--json",
     "--permission-mode",
     PRESET[turn.access],

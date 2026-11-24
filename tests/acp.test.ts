@@ -547,3 +547,34 @@ test("over ACP, an agent with no command line says what's missing", async () => 
   } as const;
   await assert.rejects(bridge(turn), /ACP 要在 command 写启动命令/);
 });
+
+test("ACP picks the configured model before prompting and refuses an unavailable model", async () => {
+  const agent = acpAgent(home, "model", `
+let configured = '';
+on['session/new'] = (m) => send({id:m.id,result:{sessionId:'agent-session',
+  models:{currentModelId:'one',availableModels:[{modelId:'one'},{modelId:'two'}]}}});
+on['session/set_model'] = (m) => { configured = m.params.modelId; send({id:m.id,result:{}}); };
+on['session/prompt'] = (m) => {
+  say(configured || 'wrong');
+  send({id:m.id,result:{stopReason:'end_turn'}});
+};
+`);
+  for (const model of ["two", "missing"]) {
+    const child = spawn(process.execPath, [
+      join(import.meta.dirname, "../plugins/acp/bridge.ts"),
+      JSON.stringify({ command: [process.execPath, agent], cwd: home, prompt: "go", access: "read", model: "acp::" + model }),
+    ]);
+    let out = "";
+    child.stdout.on("data", (chunk) => (out += chunk));
+    const code = await new Promise((resolve) => child.on("close", resolve));
+    const last = JSON.parse(out.trim().split("\n").at(-1)!);
+    if (model === "two") {
+      assert.equal(code, 0);
+      assert.equal(last.text, "two");
+    } else {
+      assert.equal(code, 1);
+      assert.match(last.error, /模型/);
+      assert.equal(last.text, undefined);
+    }
+  }
+});

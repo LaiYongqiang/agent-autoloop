@@ -121,3 +121,11 @@ test("ZCode: check runs version, and says what to do when the program is missing
   assert.equal(zcode.check!(fake), null);
   assert.match(zcode.check!(join(scratch, "missing.cjs"))!, /^ZCode 用不了：/);
 });
+
+test("ZCode passes the model pair to its managed launcher for a new session", () => {
+  const program = "/ops/zcode-headless.sh";
+  const model = "bigmodel-api::GLM-5.4";
+  assert.deepEqual(withProgram({ program, model }).slice(1, 5),
+    ["--autoloop-model", model, "--mode", "edit"]);
+  assert.ok(!withProgram({ program, model, resume: "sess_1" }).includes("--autoloop-model"));
+});

@@ -209,3 +209,10 @@ test("DSH: check says what to do when dsh isn't installed", () => {
   assert.equal(checked.status, 0, checked.stderr);
   assert.match(checked.stdout, /^DSH 用不了：.*找不到 dsh/);
 });
+
+test("DSH gives the selected model to the managed launcher without changing its permission flags", () => {
+  assert.deepEqual(
+    dsh.command({ ...turn, program: "/ops/dsh-desktop-model.sh", model: "gateway::new-model" }).slice(1, 7),
+    ["headless", "--autoloop-model", "gateway::new-model", "--json", "--permission-mode", "workspace-write"],
+  );
+});
