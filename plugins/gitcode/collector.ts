@@ -1,7 +1,8 @@
-import { author, checkAccount, owned, pages, reader, type Options, type Read } from "./api.ts";
+import { author, checkAccount, owned, ownedAccount, pages, reader, type Options, type Read } from "./api.ts";
 import { changes, pullRevision } from "./changes.ts";
 import { evidenceParts, pack, type Evidence, type Text } from "./evidence.ts";
 import {
+  ACCOUNT_SCOPE,
   actorId,
   decimal,
   DISCOVER,
@@ -15,7 +16,7 @@ import {
   type Config,
   type Target,
 } from "./input.ts";
-import { platformCi, platformLinks, platformParts } from "./platform.ts";
+import { platformCi, platformLinks, platformParts, platformReviews } from "./platform.ts";
 import { references } from "./references.ts";
 import { ciReport, reviewSummary } from "./reports.ts";
 
@@ -40,6 +41,8 @@ function textReader(token: string): Text {
 
 const collection = (target: Target) => (target.kind === "pr" ? "pulls" : "issues");
 function linkFor({ repo, kind, number }: Target) {
+  if (repo === ACCOUNT_SCOPE)
+    return kind === "pr" ? "https://gitcode.com/dashboard/pulls" : "https://gitcode.com/dashboard/issues";
   const repoUrl = `https://gitcode.com/${repo}`;
   if (number === "own") return repoUrl;
   return `${repoUrl}/${kind === "pr" ? "merge_requests" : "issues"}/${number}`;
@@ -54,9 +57,8 @@ function schedule(config: Config, run: string): Event[] {
     detail: JSON.stringify({ scheduled: true, scanRun: run }),
     link: "",
   });
-  const found = [...config.repositories.keys()].flatMap((repo) =>
-    ["pr", "issue"].map((kind) => make(SWEEP, `gitcode:${repo}:${kind}:own`)),
-  );
+  const repos = config.accountWide ? [ACCOUNT_SCOPE] : [...config.repositories.keys()];
+  const found = repos.flatMap((repo) => ["pr", "issue"].map((kind) => make(SWEEP, `gitcode:${repo}:${kind}:own`)));
   return [...found, ...config.targets.map(({ subject }) => make(VERIFY, subject))];
 }
 
@@ -74,6 +76,38 @@ function scanEvent(scan: Scan, type: string, subject: string): Event {
 async function discover(scan: Scan, config: Config, read: Read, emit: Emit) {
   const { target } = scan;
   const filter = target.kind === "pr" ? "author" : "creator";
+  if (target.repo === ACCOUNT_SCOPE) {
+    const { items, nextPage, ...coverage } = await ownedAccount(read, target.kind, config.account, target.page);
+    const ownedItems = items.filter(
+      ({ owned: isOwned, repo }) =>
+        isOwned && (config.repositories.size === 0 || config.repositories.has(repo.toLowerCase())),
+    );
+    const subjects = ownedItems.map(({ repo, number }) => scanSubject({ ...target, repo }, 1, number));
+    const nextRequest = nextPage && { type: scan.auto ? SWEEP : DISCOVER, subject: scanSubject(target, nextPage) };
+    const queued =
+      scan.auto && scan.canFollow
+        ? subjects.flatMap((subject) =>
+            scan.scheduled && config.targets.some((item) => item.subject === subject)
+              ? []
+              : [scanEvent(scan, FOLLOW, subject)],
+          )
+        : [];
+    const continued = scan.auto && scan.canContinue && nextRequest;
+    return [
+      emit("gitcode.discovery.observed", "GitCode 本人事项发现", {
+        ...coverage,
+        scope: "account",
+        subjects,
+        ...(target.page > 1 ? { startPage: target.page, canonicalSubject: scanSubject(target) } : {}),
+        ...(nextRequest ? { nextRequest } : {}),
+        ...(scan.auto
+          ? { queued: queued.length, continuationQueued: Boolean(continued), followLimit: !scan.canFollow }
+          : {}),
+      }),
+      ...queued,
+      ...(continued ? [scanEvent(scan, continued.type, continued.subject)] : []),
+    ];
+  }
   const { items, nextPage, ...coverage } = await owned(
     read,
     `/repos/${target.repo}/${collection(target)}`,
@@ -295,6 +329,15 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
   const item = record(reply.value);
   if (decimal(item.number) !== target.number || typeof item.state !== "string" || !item.state)
     return [failed(emit, target, "invalid_response")];
+  if (
+    config.accountWide &&
+    !config.repositories.has(target.repo.toLowerCase()) &&
+    !config.targets.some(
+      ({ repo, number, kind }) => repo === target.repo && number === target.number && kind === target.kind,
+    ) &&
+    author(item)?.toLowerCase() !== config.account.toLowerCase()
+  )
+    return [failed(emit, target, "account_scope_mismatch")];
   const text = textReader(token);
   const body = text(item.body, 400);
   const { items, nextPage, ...comments } = await pages(
@@ -309,7 +352,8 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
   const continued = scan.auto && scan.canFollow && nextRequest;
   const follow = continued ? [scanEvent(scan, FOLLOW, continued.subject)] : [];
   const firstPage = target.page === 1;
-  const maxFileParts = Math.min(8, Math.floor((100 - items.length - 5 - follow.length) / 2));
+  const maxFileParts = Math.min(8, Math.floor((100 - items.length - 6 - follow.length) / 2));
+  const reviews = firstPage && target.kind === "pr" ? platformReviews(item, text) : null;
   const [evidence, links, ci] = await Promise.all(
     firstPage
       ? [
@@ -320,7 +364,7 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
       : [[], null, null],
   );
   const available = 100 - 1 - items.length - evidence.length - follow.length;
-  const structured = links ? platformParts(links, ci, Math.min(10, available - 1)) : [];
+  const structured = links ? platformParts(links, ci, reviews, Math.min(10, available - 1)) : [];
   const object = emit("gitcode.object.observed", "GitCode 事项核实", {
     coverage: comments.coverage === "complete" ? "complete" : "partial",
     ...(firstPage ? {} : { scope: "comment-page", canonicalSubject: scanSubject(target) }),
@@ -334,7 +378,11 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
     bodyTruncated: body.truncated,
     ...labels(item.labels, text),
     ...(target.kind === "pr"
-      ? { ...prFacts(item, text), currentCi: ci?.observed ? "observed" : "unverified" }
+      ? {
+          ...prFacts(item, text),
+          currentCi: ci?.observed ? "observed" : "unverified",
+          ...(reviews?.decision !== undefined ? { reviewDecision: reviews.decision } : {}),
+        }
       : issueFacts(item, text)),
     comments: {
       ...comments,

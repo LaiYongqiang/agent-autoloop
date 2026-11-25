@@ -1,5 +1,6 @@
+export const ACCOUNT_SCOPE = "@account";
 const SUBJECT =
-  /^(?:gitcode|gc([1-9][0-9]{0,3})):([a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*):(pr|issue):(own|[1-9][0-9]{0,19})$/;
+  /^(?:gitcode|gc([1-9][0-9]{0,3})):(@account|[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*):(pr|issue):(own|[1-9][0-9]{0,19})$/;
 const REPO = /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i;
 export const DISCOVER = "gitcode.discover.requested";
 export const VERIFY = "gitcode.verify.requested";
@@ -12,6 +13,7 @@ export type Kind = "pr" | "issue";
 export type Target = { repo: string; kind: Kind; number: string; subject: string; page: number };
 export type Config = {
   account: string;
+  accountWide: boolean;
   repositories: ReadonlyMap<string, string>;
   targets: Target[];
   botIds: ReadonlySet<string>;
@@ -37,35 +39,50 @@ function strings(value: unknown, limit: number, field: string, check: (item: str
 }
 
 export function parseConfig(raw: unknown): Config {
-  const { account, repositories, targets, botIds } = record(raw);
+  const { account, accountWide: rawAccountWide, repositories, targets, botIds } = record(raw);
   if (typeof account !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,63}$/i.test(account))
     throw new Error("GitCode 配置项 account 无效");
-  const allowed = strings(repositories, 16, "repositories", (repo) => repo.length <= 65 && REPO.test(repo));
-  if (!allowed.length) throw new Error("GitCode repositories 不能为空");
+  if (rawAccountWide !== undefined && typeof rawAccountWide !== "boolean")
+    throw new Error("GitCode 配置项 accountWide 无效");
+  const accountWide = rawAccountWide === true;
+  const allowed = strings(repositories ?? [], 16, "repositories", (repo) => repo.length <= 65 && REPO.test(repo));
+  if (!allowed.length && !accountWide) throw new Error("GitCode repositories 不能为空");
   const byName = new Map(allowed.map((repo) => [repo.toLowerCase(), repo]));
   const pinned = strings(targets ?? [], 50, "targets", () => true);
   return {
     account,
+    accountWide,
     repositories: byName,
-    targets: pinned.map((subject) => requireTarget(subject, byName)),
+    targets: pinned.map((subject) => requireTarget(subject, byName, accountWide)),
     botIds: new Set(strings(botIds ?? [], 50, "botIds", (id) => actorId(id) !== null).map((id) => id.toLowerCase())),
   };
 }
 
-function requireTarget(subject: string, repositories: Config["repositories"]) {
-  const target = parseTarget(subject, repositories, VERIFY);
+function requireTarget(subject: string, repositories: Config["repositories"], accountWide: boolean) {
+  const target = parseTarget(subject, repositories, VERIFY, accountWide);
   if (!target || target.page !== 1) throw new Error("GitCode 配置项 targets 无效");
   return target;
 }
 
-function parseTarget(value: unknown, allowed: Config["repositories"], type: string): Target | null {
+function parseTarget(
+  value: unknown,
+  allowed: Config["repositories"],
+  type: string,
+  accountWide = false,
+): Target | null {
   if (typeof value !== "string" || value.length > 100) return null;
   const match = SUBJECT.exec(value);
   if (!match) return null;
   const [, page, slug, kind, number] = match;
   if (page === "1" || (number === "own" ? ![DISCOVER, SWEEP].includes(type) : ![VERIFY, FOLLOW].includes(type)))
     return null;
-  const repo = allowed.get(slug);
+  if (slug === ACCOUNT_SCOPE) {
+    return accountWide && number === "own"
+      ? { repo: ACCOUNT_SCOPE, kind: kind === "pr" ? "pr" : "issue", number, subject: value, page: Number(page ?? 1) }
+      : null;
+  }
+  const repo =
+    allowed.get(slug) ?? (accountWide && allowed.size === 0 && slug.length <= 65 && REPO.test(slug) ? slug : null);
   return repo ? { repo, kind: kind === "pr" ? "pr" : "issue", number, subject: value, page: Number(page ?? 1) } : null;
 }
 
@@ -96,7 +113,7 @@ export function readTarget(events: unknown[], config: Config) {
         : source !== OBSERVATION_SOURCE || ![SWEEP, FOLLOW].includes(type)
     )
       return null;
-    const target = parseTarget(subject, config.repositories, type);
+    const target = parseTarget(subject, config.repositories, type, config.accountWide);
     if (!target || (selected && target.subject !== selected.subject)) return null;
     selected = target;
     const meta = requestMeta(detail);

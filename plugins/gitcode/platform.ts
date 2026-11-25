@@ -1,7 +1,7 @@
 import { pages, type Read } from "./api.ts";
-import { commitSha } from "./changes.ts";
+import { commitSha, pullRevision } from "./changes.ts";
 import { evidenceParts, type Text } from "./evidence.ts";
-import { decimal, record, type Config, type Target } from "./input.ts";
+import { actorId, decimal, record, type Config, type Target } from "./input.ts";
 
 function relatedLink(value: unknown, kind: Target["kind"], repositories: Config["repositories"], text: Text) {
   const item = record(value);
@@ -150,11 +150,82 @@ export async function platformCi(read: Read, target: Target, headSha: string | n
   };
 }
 
+function reviewEntry(value: unknown, text: Text) {
+  const item = record(value);
+  const id = actorId(item.id);
+  const reviewer = text(item.login, 64);
+  const state = text(item.accept_status, 48);
+  if (!id || !reviewer.text || reviewer.truncated || !state.text || state.truncated) return null;
+  const decision =
+    state.text === "reject"
+      ? "CHANGES_REQUESTED"
+      : state.text === "true" && item.accept === true
+        ? "APPROVED"
+        : state.text === "optional" && item.accept === false
+          ? "REVIEW_REQUIRED"
+          : null;
+  return { id, reviewerId: id, reviewer: reviewer.text, state: state.text, decision };
+}
+
+export function platformReviews(item: Record<string, unknown>, text: Text) {
+  const raw = item.approval_reviewers;
+  const reviews = new Map<string, NonNullable<ReturnType<typeof reviewEntry>>>();
+  let complete = Array.isArray(raw) && raw.length <= 100;
+  if (Array.isArray(raw)) {
+    for (const value of raw.slice(0, 100)) {
+      const review = reviewEntry(value, text);
+      if (!review || reviews.has(review.id)) complete = false;
+      else {
+        if (!review.decision) complete = false;
+        reviews.set(review.id, review);
+      }
+    }
+  }
+  const rows = [...reviews.values()];
+  const { headSha } = pullRevision(item);
+  const gate = record(item.mergeable_state);
+  const rejected = rows.some(({ decision }) => decision === "CHANGES_REQUESTED");
+  const approved = rows.some(({ decision }) => decision === "APPROVED");
+  const pending = rows.some(({ decision }) => decision === "REVIEW_REQUIRED");
+  const decision = !complete
+    ? undefined
+    : rejected
+      ? "CHANGES_REQUESTED"
+      : approved && gate.approval_reviewers_required_passed === true && gate.approval_approvers_required_passed === true
+        ? "APPROVED"
+        : pending ||
+            gate.approval_reviewers_required_passed === false ||
+            gate.approval_approvers_required_passed === false
+          ? "REVIEW_REQUIRED"
+          : rows.length === 0
+            ? null
+            : undefined;
+  return {
+    meta: {
+      facet: "reviews",
+      scope: "current",
+      ...(headSha ? { headSha } : {}),
+      coverage: complete ? "complete" : Array.isArray(raw) ? "partial" : "unverified",
+      ...(decision !== undefined ? { decision } : {}),
+      count: rows.length,
+    },
+    reviews: rows,
+    decision,
+  };
+}
+
 export function platformParts(
   links: Awaited<ReturnType<typeof platformLinks>>,
   ci: Awaited<ReturnType<typeof platformCi>> | null,
+  reviews: Awaited<ReturnType<typeof platformReviews>> | null,
   maxParts: number,
 ) {
-  const linksParts = evidenceParts(links.meta, "links", links.links, ci ? Math.max(1, maxParts - 1) : maxParts);
-  return ci ? [...linksParts, ...evidenceParts(ci.meta, "rows", ci.rows, maxParts - linksParts.length)] : linksParts;
+  const reserved = (ci ? 1 : 0) + (reviews ? 1 : 0);
+  const linksParts = evidenceParts(links.meta, "links", links.links, Math.max(1, maxParts - reserved));
+  let remaining = Math.max(0, maxParts - linksParts.length);
+  const ciParts =
+    ci && remaining > 0 ? evidenceParts(ci.meta, "rows", ci.rows, Math.max(1, remaining - (reviews ? 1 : 0))) : [];
+  remaining = Math.max(0, remaining - ciParts.length);
+  const reviewParts = reviews && remaining > 0 ? evidenceParts(reviews.meta, "rows", reviews.reviews, remaining) : [];
+  return [...linksParts, ...ciParts, ...reviewParts];
 }

@@ -59,3 +59,29 @@ test("a good master key works, with or without a trailing newline; a missing one
   assert.match(made.file(), /^[A-Za-z0-9_-]{43}$/);
   assert.equal(made.stdout.trim(), made.file());
 });
+
+test("a loopback Hub preserves a damaged master key even when a public URL is configured", () => {
+  const home = join(root, "local-broken");
+  mkdirSync(home);
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify({
+      url: "http://127.0.0.1:3350",
+      hub: { listen: "127.0.0.1:3350", publicUrl: "https://hub.example" },
+    }),
+  );
+  writeFileSync(join(home, "master.key"), "bad-key", { mode: 0o600 });
+  const started = spawnSync(
+    process.execPath,
+    [
+      "--disable-warning=ExperimentalWarning",
+      "--input-type=module",
+      "-e",
+      `const hub = await import(${runtime}); console.log(hub.environment.secret)`,
+    ],
+    { env: { ...process.env, AGENT_AUTOLOOP_HOME: home }, encoding: "utf8" },
+  );
+  assert.notEqual(started.status, 0);
+  assert.match(started.stderr, /master\.key/);
+  assert.equal(readFileSync(join(home, "master.key"), "utf8"), "bad-key");
+});

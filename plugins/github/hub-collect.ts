@@ -88,7 +88,7 @@ if (import.meta.main) {
     };
     if (process.argv[3] === "--receipt") {
       const events = githubReceipt(result, process.env.AGENT_AUTOLOOP_RUN ?? "");
-      const status = events.length === 1 ? "partial" : result.status;
+      const status = JSON.parse(events[0].detail).status as keyof typeof summary;
       process.stdout.write(`${summary[status]}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ events })}\n\`\`\`\n`);
     } else {
       process.stdout.write(`${summary[result.status]}\n${JSON.stringify(result)}\n`);

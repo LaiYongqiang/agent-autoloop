@@ -45,7 +45,10 @@ test("an agent out of quota is handed nothing until it resets, and what comes me
   const second = claim(at(1))!;
   finish(first.run, first.token, limited(at(60)), at(2));
   assert.equal(claim(at(3)), null, "#3 is queued for the same agent, and held");
-  assert.equal(stateOf(at(3)).runs.find((run) => run.id === first.run)?.notBefore, new Date(at(60)).toISOString());
+  const waiting = stateOf(at(3)).runs.find((run) => run.id === first.run);
+  assert.equal(waiting?.notBefore, new Date(at(60)).toISOString());
+  assert.equal(waiting?.state, "queued");
+  assert.equal(waiting?.stateLabel, "等待重试");
   feedback("#4", at(4));
   assert.deepEqual(
     all<{ state: string }>("SELECT state FROM runs WHERE rule = '意见' AND id NOT IN (?, ?)", [
@@ -72,6 +75,7 @@ test("an agent out of quota is handed nothing until it resets, and what comes me
     null,
     "past its reset an agent is free, before the tick that lifts the row",
   );
+  assert.equal(stateOf(at(60) + 1).runs.find((run) => run.id === first.run)?.stateLabel, "排队中");
   tick(at(60));
   const after = [claim(at(60)), claim(at(60)), claim(at(60))];
   assert.ok(

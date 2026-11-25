@@ -90,7 +90,7 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       hub.all<{ type: string; subject: string }>(
         "SELECT type,subject FROM events WHERE source='gitcode-observation' ORDER BY id",
       );
-    for (let attempt = 0; attempt < 40 && observed().length < 8; attempt += 1) {
+    for (let attempt = 0; attempt < 40 && observed().length < 9; attempt += 1) {
       await worker.tick();
       await delay(20);
     }
@@ -115,6 +115,7 @@ test("real Hub and worker dispatch cron and manual requests, coalesce a queued t
       [
         "gitcode.discovery.observed",
         "gitcode.discovery.observed",
+        "gitcode.evidence.observed",
         "gitcode.evidence.observed",
         "gitcode.evidence.observed",
         "gitcode.evidence.observed",

@@ -1,4 +1,4 @@
-import { decimal, record } from "./input.ts";
+import { decimal, record, type Kind } from "./input.ts";
 
 const BASE = "https://api.gitcode.com/api/v5";
 const PAGE_SIZE = 20;
@@ -65,6 +65,51 @@ export function owned(read: Read, path: string, filter: "author" | "creator", ac
   );
 }
 
+function repoSlug(item: Record<string, unknown>, kind: Kind, number: string) {
+  const direct = record(item.repository).full_name ?? record(record(item.base).repo).full_name;
+  if (typeof direct === "string" && direct.length <= 65 && /^[a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*$/i.test(direct))
+    return direct.toLowerCase();
+  const url = typeof item.html_url === "string" ? item.html_url : "";
+  const match =
+    /^https:\/\/gitcode\.com\/([a-z0-9][a-z0-9_.-]*\/[a-z0-9][a-z0-9_.-]*)\/(issues|pull|pulls|merge_requests)\/([1-9][0-9]{0,19})\/?$/i.exec(
+      url,
+    );
+  if (
+    !match ||
+    match[1].length > 65 ||
+    match[3] !== number ||
+    (match[2].toLowerCase() === "issues") !== (kind === "issue")
+  )
+    return null;
+  return match[1].toLowerCase();
+}
+
+export function ownedAccount(read: Read, kind: Kind, account: string, startPage = 1) {
+  return pages(
+    read,
+    kind === "pr" ? "/user/pulls" : "/user/issues",
+    {
+      state: "all",
+      sort: "created",
+      direction: "asc",
+      ...(kind === "pr" ? { scope: "created_by_me" } : { filter: "created" }),
+    },
+    (value) => {
+      const item = record(value);
+      const number = decimal(item.number);
+      const owner = author(item);
+      const repo = number && repoSlug(item, kind, number);
+      return number && owner && repo
+        ? { id: `${repo}:${number}`, number, repo, owned: owner.toLowerCase() === account.toLowerCase() }
+        : null;
+    },
+    PAGE_SIZE,
+    startPage,
+    // A cross-repository list needs space for repository identifiers in the observation event.
+    1,
+  );
+}
+
 type Identified = { id: string };
 async function pageItems(read: Read, path: string, query: Record<string, string>, page: number, size: number) {
   const result = await read(path, { ...query, per_page: String(size), page: String(page) });
@@ -84,9 +129,10 @@ export async function pages<Item extends Identified>(
   parse: (value: unknown) => Item | null,
   size = PAGE_SIZE,
   startPage = 1,
+  maxPages = MAX_PAGES,
 ) {
   const found = new Map<string, Item>();
-  const endPage = startPage + MAX_PAGES;
+  const endPage = startPage + maxPages;
   for (let page = startPage; page < endPage; page += 1) {
     const result = await pageItems(read, path, query, page, size);
     if ("reason" in result) return pageResult(found, result.reason);

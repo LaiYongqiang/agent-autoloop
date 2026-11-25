@@ -51,6 +51,9 @@ node plugins/github/collector.ts '{"mode":"verify","repo":"HKUDS/DeepTutor","kin
 
 回执由一条 `github.collection.observed` 和若干 `github.collection.evidence` 组成，同一轮的 `subject` 为 `github:run:<轮次>`。`readGitHubReceipt` 核对分块完整性和哈希后恢复版本化报告。超出单轮回执容量只回报 `partial / receipt_capacity`，不发布截断的成功结果。应先核准私有仓库内容的留存范围：证据是 Base64 编码，不是加密。省略 `--receipt` 仍可在本机用第二行 JSON 调试。
 
+同机投影经过核验后，可在接单程序和投影进程中分别设置 `PATROL_GITHUB_CACHE`，指向同一个绝对私有目录。接单程序的回执会提供一条带 `cachePath` 和 `sha256` 的观察。文件名包含轮次和原始 JSON 的 SHA-256，同一轮的不同内容有各自的文件。读取方核对目录、轮次、摘要与报告格式。单份缓存上限为 16 MiB，写入失败时沿用分块回执。需要历史重放时一并保留缓存。
+
+
 Hub 的 `done` 不代表 GitHub 核实成功；领域状态必须读回执。当前没有将报告接入 Workbench、持久化基线或替换现网 Tracker。不要在旧定时仍运行时开启生产定时；先验收受理与成功时间区分、失败保留旧结果、订阅生命周期、单派发及回退。
 
 ## 隔离 Hub 联调（2026-11-19）

@@ -1,5 +1,8 @@
 // Failure modes: a manual subject escapes the configured repository, unrelated events trigger a pull, or a failed read looks like success.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { githubHubRequests, runGitHubHubCollection } from "../plugins/github/hub-collect.ts";
 import { githubReceipt, readGitHubReceipt } from "../plugins/github/receipt.ts";
@@ -120,4 +123,24 @@ test("large observations do not masquerade as complete when the receipt cannot c
   events.forEach(parseEvent);
   assert.equal(events.length, 1);
   assert.deepEqual(readGitHubReceipt(events), { status: "partial", reason: "receipt_capacity", report: null });
+});
+
+test("explicit cache preserves large GitHub receipts, validates their hash, and never overwrites a prior observation", (t) => {
+  const cache = mkdtempSync(join(tmpdir(), "gitcode-receipt-cache-"));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const report = { version: 1, status: "complete", batches: [{ text: "😺".repeat(100_000) }] } as const;
+  const first = githubReceipt(report, "17", cache);
+  const different = githubReceipt({ ...report, batches: [{ text: "changed" }] }, "17", cache);
+  first.forEach(parseEvent);
+  assert.equal(first.length, 1);
+  assert.equal(different.length, 1);
+  const manifest = JSON.parse(first[0].detail);
+  assert.equal(manifest.cachePath, join(cache, `run-17-${manifest.sha256}.json`));
+  assert.deepEqual(readGitHubReceipt(first, cache)?.report, JSON.parse(JSON.stringify(report)));
+  assert.equal(readGitHubReceipt(first), null);
+  assert.equal(readGitHubReceipt([{ ...first[0], detail: JSON.stringify({ ...manifest, sha256: "" }) }], cache), null);
+  assert.equal(
+    readGitHubReceipt([{ ...first[0], detail: JSON.stringify({ ...manifest, cachePath: "other.json" }) }], cache),
+    null,
+  );
 });

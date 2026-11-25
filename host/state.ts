@@ -130,7 +130,25 @@ function tagsOf(rules: Rules) {
   return (rule: string) => tags.get(rule) ?? [];
 }
 
-function runView(run: Row, all: Reads["all"], tags: string[], until?: string) {
+const RUN_STATE_LABELS: Record<string, string> = {
+  queued: "排队中",
+  claimed: "正在处理",
+  unknown: "状态未知",
+  done: "已完成",
+  nothing: "无需处理",
+  failed: "执行失败",
+  cancelled: "已取消",
+};
+
+const CARD_STATE_LABELS: Record<string, string> = {
+  open: "待处理",
+  decided: "已决定",
+  done: "已完成",
+  closed: "已关闭",
+};
+
+function runView(run: Row, all: Reads["all"], tags: string[], queue?: { now: number; until?: string }) {
+  const until = queue?.until;
   const notBefore =
     run.state === "queued" && !quotaProbe(run) && until && until > run.not_before ? until : run.not_before;
   return {
@@ -139,6 +157,10 @@ function runView(run: Row, all: Reads["all"], tags: string[], until?: string) {
     tags,
     agent: run.agent,
     state: run.state,
+    stateLabel:
+      queue && run.state === "queued" && run.attempts > 0 && Date.parse(String(notBefore)) > queue.now
+        ? "等待重试"
+        : (RUN_STATE_LABELS[String(run.state)] ?? run.state),
     attempts: run.attempts,
     createdAt: run.created_at,
     claimedAt: run.claimed_at,
@@ -228,9 +250,16 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
     spending: spendingOf(all, now, rules.timezone),
     totals: { ...tally(counts), attention: openCards.length },
     // The owner's own: which matter a card is about, and what its asker left for whoever carries on. Channels don't get them.
-    cards: openCards.map((card) => ({ ...view(card), tags: tags(card.rule), lane: card.lane, about: card.about })),
+    cards: openCards.map((card) => ({
+      ...view(card),
+      stateLabel: CARD_STATE_LABELS[String(card.state)] ?? card.state,
+      tags: tags(card.rule),
+      lane: card.lane,
+      about: card.about,
+    })),
     recentCards: recentCards.map((card) => ({
       ...view(card),
+      stateLabel: CARD_STATE_LABELS[String(card.state)] ?? card.state,
       tags: tags(card.rule),
       lane: card.lane,
       about: card.about,
@@ -280,7 +309,7 @@ export function stateOf(now: number, before: number | undefined, rules: Rules, {
         : undefined;
       return { id, name, ...presence(`channel:${id}`), ...(lastFailure && { lastFailure }) };
     }),
-    runs: visible.map((run) => runView(run, all, tags(run.rule), limits.get(run.agent)?.until)),
+    runs: visible.map((run) => runView(run, all, tags(run.rule), { now, until: limits.get(run.agent)?.until })),
     hasMore,
     nextBefore: hasMore ? page[PAGE - 1].id : null,
     unrouted: unrouted(),

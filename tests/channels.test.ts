@@ -261,7 +261,7 @@ test("feishu: sends once per card, updates in place, reports failure, and only r
   await withTempDir(async (dir) => {
     const log = join(dir, "lark.log");
     const lark = join(dir, "lark-cli");
-    // A stand-in for lark-cli: records each call; `event consume` prints two clicks and waits to be stopped.
+    // A stand-in for lark-cli: records each call; `event consume` prints clicks and waits to be stopped.
     writeFileSync(
       lark,
       `#!/bin/sh
@@ -270,6 +270,8 @@ case "$*" in
   *"event consume"*)
     echo '{"action_value":"{\\"card\\":5,\\"choice\\":1}","operator_id":"ou_me","message_id":"om_5"}'
     echo '{"action_value":"{\\"other\\":1}","operator_id":"ou_me","message_id":"om_5"}'
+    echo '{"action_value":"{\\"card\\":5,\\"choice\\":0}","message_id":"om_5"}'
+    echo '{"action_value":"{\\"card\\":5,\\"choice\\":0}","operator_id":"ou_delegate","message_id":"om_5"}'
     exec sleep 30 ;;
   *fail-me*) exit 1 ;;
   *) cat > /dev/null; echo '{"ok":true,"data":{"message_id":"om_5"}}' ;;
@@ -335,7 +337,10 @@ esac
     );
     assert.deepEqual(
       calls.filter((c) => c[0] === "answer"),
-      [["answer", 5, { choice: 1, by: "ou_me", ref: "om_5" }]],
+      [
+        ["answer", 5, { choice: 1, by: "ou_me", ref: "om_5" }],
+        ["answer", 5, { choice: 0, by: "ou_delegate", ref: "om_5" }],
+      ],
     );
   });
 });

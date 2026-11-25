@@ -21,10 +21,19 @@ test("a rule's finished runs page back with their events, even across newer unfi
       const job = hub.claimNext("w1", String(i), at(i))!;
       hub.finish(job.run, job.token, { outcome: "done" }, at(i));
     }
-    hub.ingest("app", { id: "pending", type: "feedback.new", subject: "pending" }, at(22));
-    const expected = (await owner.state()).runs.filter((run: any) => run.rule === "意见" && run.state === "done");
+    const now = Date.now();
+    hub.ingest("app", { id: "retry", type: "feedback.new", subject: "retry" }, now);
+    const retry = hub.claimNext("w1", "retry", now)!;
+    hub.finish(retry.run, retry.token, { outcome: "failed", error: "fixture retry" }, now);
+    hub.ingest("app", { id: "pending", type: "feedback.new", subject: "pending" }, now);
+    const state = await owner.state();
+    const active = state.runs.find((run: any) => run.id === retry.run);
+    assert.equal(active.state, "queued");
+    assert.equal(active.stateLabel, "等待重试");
+    const expected = state.runs.filter((run: any) => run.rule === "意见" && run.state === "done");
     const first = await owner.ruleRuns("意见");
     assert.deepEqual(first.runs, expected.slice(0, 20));
+    assert.ok(first.runs.every(({ stateLabel }: any) => stateLabel === "已完成"));
     assert.equal(first.nextBefore, expected[19].id);
     const next = await owner.ruleRuns("意见", first.nextBefore);
     assert.deepEqual(next.runs, expected.slice(20));

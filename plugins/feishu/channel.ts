@@ -212,7 +212,7 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
     }
   }
 
-  /** Only the owner's click on the card that was sent counts; the hub checks both. */
+  /** The hub checks the actual operator against the configured answerers and the original message. */
   async function clicked(line: string) {
     const event = JSON.parse(line);
     const form = safeJson(event.form_value);
@@ -228,9 +228,11 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
           ? Number(words[1])
           : null;
     if (!Number.isInteger(cardId)) return;
+    const operator = event.operator_id;
+    if (typeof operator !== "string" || !operator.trim()) return;
     const note = typeof form?.note === "string" ? form.note : undefined;
     const given: { choice?: number; by?: string; ref?: string; text?: string } = {
-      by: event.operator_id,
+      by: operator,
       ref: event.message_id,
     };
     if (words) {
@@ -246,7 +248,7 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
     }
     const answer = await hub.answer(cardId, given);
     const how = words ? "text submitted" : form ? "note submitted" : "answered";
-    log(`card ${cardId}: ${how} by ${event.operator_id}, ${answer.changed ? "counted" : "already settled"}`);
+    log(`card ${cardId}: ${how} by ${operator}, ${answer.changed ? "counted" : "already settled"}`);
   }
 
   async function listen() {

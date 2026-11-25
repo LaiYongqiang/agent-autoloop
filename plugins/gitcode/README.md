@@ -48,6 +48,15 @@ Content-Type: application/json
 
 仓库在 `subject` 中一律小写，API 请求使用配置中的仓库拼写。Issue 用 `:issue:<编号>`；发现请求用 `gitcode.discover.requested` 和 `:pr:own` / `:issue:own`。不要用本人直跑规则的接口替代来源事件：两者的来源和读取权限不同。同一次手动操作重试沿用 `id`；另一次刷新用新 `id`。
 
+可选的 `accountWide: true` 将定时发现切到账号列表，使用 `gitcode:@account:pr:own` 与 `gitcode:@account:issue:own`。配置了 `repositories` 时仍按清单过滤。配置为空时，未显式关注的事项须在详情中再次核对作者；作者缺失时回报 `account_scope_mismatch`。列表返回 `scope: "account"`、`subjects` 和可用的下一页请求。账号发现按页回执，达到扫描上限时保留部分覆盖状态。[本人 PR API](https://docs.gitcode.com/docs/apis/get-api-v-5-users-merge-requests/) · [本人 Issue API](https://docs.gitcode.com/docs/apis/get-api-v-5-user-issues/)
+
+GitCode PR 回执的 `reviews` 面从 PR 详情的 `approval_reviewers` 记录当前评审人状态。平台明确拒绝时报告 `CHANGES_REQUESTED`。只有评审和审批门禁均有可核对的通过结果且存在已通过评审时，才报告 `APPROVED`。缺少有效数据时省略结论。[PR 详情 API](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls-number/)
+
+同机消费者需要保留溢出的原始证据时，可在接单程序设置 `PATROL_GITCODE_CACHE`，指向绝对私有路径。回执继续提供内联分块和内联覆盖，第一块可附 `cachePath`、原始 JSON 的 `sha256` 和缓存行数 `cached`。文件名为 `gitcode-<facet>-<sha256>.json`。消费者按同一目录和摘要独立验证；缓存写入失败时内联回执照常提交。
+
+内置 `source.ts` 可作为独立的入站 Webhook 适配器，在 Hub 的 `sources` 中给指定来源配置 `adapter: "gitcode"` 后启用。它验证 GitCode 的 Webhook 令牌或 HMAC 签名并翻译原生事件。对应来源密钥从 `secrets.env` 加载，事件交给该来源已有的规则匹配。[GitCode Webhook](https://docs.gitcode.com/en/docs/help/home/org_project/webhook/web-hook/)
+
+
 - 显式巡检用 `gitcode.sweep.requested` 和相同的 `:own` 标识。Hub 自动核实每个发现对象；同一轮的派单和观察用 `scanRun` 关联。普通发现不派单。规划中的定时入口使用同一巡检流程，配置的固定目标仍单独核实一次。
 - 手动结果的 `nextRequest` 给出下一批的 `type` 和 `subject`（如 `gc5:team/repo:pr:7`）；调用方用新请求 ID 提交。`canonicalSubject` 指回原事项，`startPage` 标记本批起点；分页轮次不是全量快照，合并用对象编号或评论 ID 去重。巡检链达到 Hub 安全层数前会停止自动续页并保留继续请求，失败和重复页不会盲目前进。子轮回执由有权限的 Hub 消费者按 `scanRun` 回读，不等同于外部来源对首轮的读回。
 

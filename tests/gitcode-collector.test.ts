@@ -1,5 +1,6 @@
 // A filtered list can include someone else's work or stop midway; neither an unfinished page walk nor a bot comment is proof of coverage or CI.
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,6 +8,8 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseConfig, runCollector } from "../plugins/gitcode/collector.ts";
+import gitcodeWebhook from "../plugins/gitcode/source.ts";
+import { parseEvent } from "../protocol/validate.ts";
 
 const repo = "Team/Repo";
 const own = { login: "me" };
@@ -405,4 +408,129 @@ test("the command returns a Hub receipt when credentials are unusable without pr
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("PR verification uses the platform's current review disposition, including explicit rejections", async () => {
+  const { fetcher, calls } = fake((path) => {
+    if (path === "/repos/Team/Repo/pulls/7")
+      return {
+        ...data("7"),
+        approval_reviewers: [
+          { id: "9", login: "alice", accept: true, accept_status: "true" },
+          { id: "10", login: "bob", accept: false, accept_status: "reject" },
+        ],
+        mergeable_state: { approval_reviewers_required_passed: false, approval_approvers_required_passed: false },
+      };
+    return [];
+  });
+  const events = await run(fetcher, [request("pr:7")]);
+  const detail = JSON.parse(events.find(({ type }) => type === "gitcode.object.observed")!.detail);
+  assert.equal(detail.reviewDecision, "CHANGES_REQUESTED");
+  const reviewFacet = events
+    .filter(({ type }) => type === "gitcode.evidence.observed")
+    .map(({ detail }) => JSON.parse(detail))
+    .find(({ facet }) => facet === "reviews");
+  assert.equal(reviewFacet.coverage, "complete");
+  assert.equal(reviewFacet.decision, "CHANGES_REQUESTED");
+  assert.deepEqual(
+    reviewFacet.rows.map(({ id, decision }: { id: string; decision: string }) => [id, decision]),
+    [
+      ["9", "APPROVED"],
+      ["10", "CHANGES_REQUESTED"],
+    ],
+  );
+  assert.equal(
+    calls.some(({ pathname }) => pathname.endsWith("/reviews")),
+    false,
+  );
+});
+
+test("account-wide verification outside the allowlist verifies ownership before reading related evidence", async () => {
+  const cfg = parseConfig({ account: "me", accountWide: true });
+  const { fetcher, calls } = fake((path) => {
+    assert.equal(path, "/repos/other/project/pulls/7");
+    return data("7", { login: "other" });
+  });
+  const event = { ...request("pr:7"), subject: "gitcode:other/project:pr:7" };
+  const results = await runCollector("collect", cfg, [event], "18", { token, fetcher, now });
+  assert.equal(calls.length, 2);
+  assert.equal(results.length, 1);
+  assert.equal(JSON.parse(results[0].detail).reason, "account_scope_mismatch");
+});
+
+test("accountWide discovery scans /user/pulls and /user/issues without repository list", async () => {
+  const cfg = parseConfig({ account: "me", accountWide: true, repositories: [] });
+  const scheduled = await runCollector("schedule", cfg, [], "18", { token, now });
+  assert.deepEqual(
+    scheduled.map((e) => e.subject),
+    ["gitcode:@account:pr:own", "gitcode:@account:issue:own"],
+  );
+  scheduled.forEach(parseEvent);
+  const { fetcher } = fake((path, query) => {
+    if (path === "/user/pulls") {
+      assert.equal(query.get("scope"), "created_by_me");
+      assert.equal(query.get("sort"), "created");
+      return query.get("page") === "1" ? [{ ...data("11"), html_url: "https://gitcode.com/OrgA/Repo1/pull/11" }] : [];
+    }
+    return [];
+  });
+  const events = await runCollector(
+    "collect",
+    cfg,
+    [{ source: "gitcode-request", type: "gitcode.sweep.requested", subject: "gitcode:@account:pr:own" }],
+    "18",
+    { token, fetcher, now },
+  );
+  const discovery = JSON.parse(events[0].detail);
+  assert.equal(discovery.scope, "account");
+  assert.deepEqual(discovery.subjects, ["gitcode:orga/repo1:pr:11"]);
+  assert.equal(events[1].type, "gitcode.verify.discovered");
+  assert.equal(events[1].subject, "gitcode:orga/repo1:pr:11");
+  events.forEach(parseEvent);
+  assert.equal(events[2].subject, "gc2:@account:pr:own");
+});
+
+test("GitCode webhook verifies token or hmac-sha256 and extracts push clues", () => {
+  const secret = "webhook-secret";
+  const mrBody = JSON.stringify({
+    object_kind: "merge_request",
+    repository: { full_name: "Team/Repo" },
+    object_attributes: {
+      iid: 42,
+      action: "open",
+      title: "Add feature",
+      description: "Details",
+      url: "https://gitcode.com/Team/Repo/merge_requests/42",
+    },
+  });
+  const [mrEvent] = gitcodeWebhook({
+    headers: { "x-gitcode-token": secret, "x-gitcode-event": "Merge Request Hook", "x-gitcode-delivery": "deliv-1" },
+    body: mrBody,
+    secret,
+  });
+  assert.equal(mrEvent.id, "deliv-1");
+  assert.equal(mrEvent.type, "merge_request.open");
+  assert.equal(mrEvent.subject, "Team/Repo#42");
+  assert.equal(mrEvent.summary, "Add feature");
+
+  const pushBody = JSON.stringify({
+    object_kind: "push",
+    ref: "refs/heads/main",
+    after: "a".repeat(40),
+    repository: { full_name: "Team/Repo", html_url: "https://gitcode.com/Team/Repo" },
+    commits: [{ message: "chore: release" }],
+  });
+  const sig = `sha256=${createHmac("sha256", secret).update(pushBody).digest("hex")}`;
+  const [pushEvent] = gitcodeWebhook({
+    headers: { "x-gitcode-signature-256": sig, "x-gitcode-event": "push" },
+    body: pushBody,
+    secret,
+  });
+  assert.equal(pushEvent.type, "push");
+  assert.match(pushEvent.detail, /^head=a{40} branch=main/);
+  assert.deepEqual(
+    gitcodeWebhook({ headers: { "x-gitcode-token": secret, "x-gitcode-event": "ping" }, body: "{}", secret }),
+    [],
+  );
+  assert.throws(() => gitcodeWebhook({ headers: { "x-gitcode-token": "wrong" }, body: "{}", secret }), /signature/);
 });

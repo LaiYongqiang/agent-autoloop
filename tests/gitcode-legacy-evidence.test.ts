@@ -1,9 +1,12 @@
 // The old tracker silently turned missing files into “no overlap” and comment text into current CI.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { readMessage, resultFrom } from "../worker/contract.ts";
 import { parseConfig, runCollector } from "../plugins/gitcode/collector.ts";
-import { evidenceParts, pack } from "../plugins/gitcode/evidence.ts";
+import { evidenceParts, pack, readEvidenceCache } from "../plugins/gitcode/evidence.ts";
 import { ciReport, reviewSummary } from "../plugins/gitcode/reports.ts";
 
 const base = "a".repeat(40);
@@ -602,4 +605,18 @@ test("GitCode's truncated compare counts a closed target parent graph, never a p
   assert.equal(await check(graph.slice(0, 2)), undefined);
   assert.equal(await check([commit(tip, parent), commit(parent, tip)]), undefined);
   assert.equal(await check([], tip), 0);
+});
+
+test("GitCode overflow stores opt-in full evidence while retaining legacy inline coverage", (t) => {
+  const cache = mkdtempSync(join(tmpdir(), "gitcode-evidence-cache-"));
+  t.after(() => rmSync(cache, { recursive: true, force: true }));
+  const items = ["short", "oversized".repeat(600)];
+  const [part] = evidenceParts({ facet: "files", coverage: "complete" }, "paths", items, 1, cache);
+  assert.deepEqual(part.paths, ["short"]);
+  assert.equal(part.coverage, "partial");
+  assert.equal(part.omitted, 1);
+  assert.ok("cached" in part && part.cached === 2);
+  assert.deepEqual(readEvidenceCache(part, cache), items);
+  assert.equal(readEvidenceCache({ ...part, sha256: "" }, cache), null);
+  assert.equal(readEvidenceCache(part), null);
 });
