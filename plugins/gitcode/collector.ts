@@ -195,7 +195,83 @@ function labels(raw: unknown, text: Text) {
   };
 }
 
-function comment(value: unknown, text: Text, botIds: Config["botIds"]) {
+function thread(item: Record<string, unknown>, account: string, text: Text) {
+  const reply = Array.isArray(item.reply) ? item.reply : null;
+  let lastAt: string | null = null;
+  let lastByOwner: boolean | null = null;
+  let latest = -Infinity;
+  let lastId = 0n;
+  for (const response of reply ?? []) {
+    const row = record(response);
+    // Editing an older reply does not give its author the last word.
+    const at = [row.created_at, row.updated_at].find(
+      (value): value is string =>
+        typeof value === "string" && /^\d{4}-\d\d-\d\d[T ]/.test(value) && Number.isFinite(Date.parse(value)),
+    );
+    if (!at) continue;
+    const timestamp = Date.parse(at);
+    const id = BigInt(decimal(row.id) ?? 0);
+    if (timestamp < latest || (timestamp === latest && id <= lastId)) continue;
+    latest = timestamp;
+    lastId = id;
+    lastAt = text(at, 40).text;
+    const login = author(row)?.trim();
+    lastByOwner = login ? login.toLowerCase() === account.toLowerCase() : null;
+  }
+  return {
+    resolved: typeof item.resolved === "boolean" ? item.resolved : null,
+    replies: reply?.length ?? null,
+    lastByOwner,
+    lastAt,
+  };
+}
+
+function* prose(body: string) {
+  let fence = "";
+  for (const line of body.split(/\r?\n/)) {
+    const marker = line.trimStart().match(/^(?:~~~|```)/)?.[0];
+    if (marker) fence = fence === marker ? "" : fence || marker;
+    else if (!fence && !line.trimStart().startsWith(">")) yield line;
+  }
+}
+
+function reviewTopics(body: string, text: Text) {
+  const topics: string[] = [];
+  let depth = Infinity;
+  for (const line of prose(body)) {
+    const match = /^([ \t]*)([1-5])[.、)]\s*(\S.*)$/.exec(line.trimEnd());
+    if (!match || /[；;。]$/.test(match[3])) continue;
+    const indent = match[1].length;
+    if (match[2] === "1" && indent < depth) {
+      depth = indent;
+      topics.length = 0;
+    }
+    if (indent === depth && Number(match[2]) === topics.length + 1) topics.push(text(match[3], 50).text);
+  }
+  return topics;
+}
+
+function requiresPrs(body: unknown, target: Target) {
+  const found = new Set<string>();
+  if (typeof body !== "string") return [];
+  for (const line of Array.from(prose(body)).flatMap((row) => row.split("。"))) {
+    const declaration =
+      /^(?:[-*]\s+)?(?:(?:本\s*PR\s*)?依赖|(?:[\w-]{1,30}\s*)?前置由|(?:建议|请)?先合入)\s*[：:]?\s*(.+)$/i.exec(
+        line.trim(),
+      );
+    if (!declaration) continue;
+    const ref = declaration[1];
+    const linked =
+      /^\[[^!\]]*!([1-9]\d{0,19})\]\(https:\/\/gitcode\.com\/([^/\s]+\/[^/\s]+)\/merge_requests\/\1\)/i.exec(ref);
+    const number =
+      linked?.[2].toLowerCase() === target.repo.toLowerCase() ? linked[1] : /^!([1-9]\d{0,19})(?![\w/])/.exec(ref)?.[1];
+    if (number && number !== target.number) found.add(number);
+    if (found.size === 5) break;
+  }
+  return [...found];
+}
+
+function comment(value: unknown, text: Text, { botIds, account }: Config) {
   const item = record(value);
   const id = decimal(item.id);
   if (!id || typeof item.body !== "string") return null;
@@ -212,6 +288,9 @@ function comment(value: unknown, text: Text, botIds: Config["botIds"]) {
     body: body.text,
     bodyTruncated: body.truncated,
     reviewSummary: reviewSummary(item.body),
+    ...(item.comment_type === "diff_comment"
+      ? { thread: thread(item, account, text), reviewTopics: reviewTopics(item.body, text) }
+      : {}),
   };
   return {
     id,
@@ -344,7 +423,7 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
     read,
     `${path}/comments`,
     {},
-    (value) => comment(value, text, config.botIds),
+    (value) => comment(value, text, config),
     20,
     target.page,
   );
@@ -380,6 +459,7 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
     ...(target.kind === "pr"
       ? {
           ...prFacts(item, text),
+          requiresPrs: requiresPrs(item.body, target),
           currentCi: ci?.observed ? "observed" : "unverified",
           ...(reviews?.decision !== undefined ? { reviewDecision: reviews.decision } : {}),
         }

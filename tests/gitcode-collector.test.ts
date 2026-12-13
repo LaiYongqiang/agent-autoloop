@@ -245,6 +245,87 @@ test("same-run verification coalesces the same object; PR facts and comments are
   assert.equal(bot.type, "gitcode.comment.observed");
 });
 
+test("review threads use replies rather than the author of the root and keep reply text private", async () => {
+  const root = { user: own, body: "root", comment_type: "diff_comment" };
+  const reply = [
+    { id: 3, user: { login: "ME" }, created_at: now(), body: "private reply" },
+    { id: 2, user: { login: "other" }, created_at: "2026-11-18T03:12:00Z", updated_at: "2026-11-20T00:00:00Z" },
+  ];
+  const { fetcher } = fake((path, query) => {
+    if (path.endsWith("/pulls/7")) return data(7);
+    if (!path.endsWith("/comments") || query.get("page") !== "1") return [];
+    return [
+      { ...root, id: 1, resolved: false, reply },
+      { ...root, id: 4 },
+      { ...root, id: 5, resolved: true, reply: [] },
+      { ...root, id: 6, reply: [reply[1]] },
+      { id: 7, body: "1. plain comment" },
+    ];
+  });
+  const events = await run(fetcher, [request("pr:7")]);
+  assert.ok(!JSON.stringify(events).includes("private reply"));
+  const [, a, b, c, d, ordinary] = events.map(({ detail }) => JSON.parse(detail));
+  assert.deepEqual(a.thread, { resolved: false, replies: 2, lastByOwner: true, lastAt: now() });
+  assert.deepEqual(b.thread, { resolved: null, replies: null, lastByOwner: null, lastAt: null });
+  assert.deepEqual(c.thread, { resolved: true, replies: 0, lastByOwner: null, lastAt: null });
+  assert.equal(d.thread.lastByOwner, false);
+  assert.equal(ordinary.thread, undefined);
+  assert.equal(ordinary.reviewTopics, undefined);
+});
+
+test("review topics preserve the outer outline past the body limit without exposing credentials or steps", async () => {
+  const body = [
+    "  1. health() 无法验证表",
+    "x".repeat(1150),
+    "  1. 连接池已经就绪；",
+    "  2. DBA 删除表；",
+    "  3. 复现问题。",
+    "  2. FOUND_ROWS 装配路径",
+    "    1. nested",
+    "  3. KV 契约测试 " + token,
+    "  4. 替换测试",
+    "  5. " + "长".repeat(60),
+    "  6. 更多",
+  ].join("\n");
+  const { fetcher } = fake((path, query) => {
+    if (path.endsWith("/pulls/7")) return data(7);
+    return path.endsWith("/comments") && query.get("page") === "1"
+      ? [{ id: 1, body, comment_type: "diff_comment" }]
+      : [];
+  });
+  const [, comment] = await run(fetcher, [request("pr:7")]);
+  const detail = JSON.parse(comment.detail);
+  assert.equal(detail.body.length, 1100);
+  assert.deepEqual(detail.reviewTopics, [
+    "health() 无法验证表",
+    "FOUND_ROWS 装配路径",
+    "KV 契约测试 [redacted]",
+    "替换测试",
+    "长".repeat(50),
+  ]);
+});
+
+test("only explicit prerequisites in the same repository survive beyond the PR preview", async () => {
+  const body = [
+    "x".repeat(430),
+    "本 PR 不依赖 !300",
+    "Paired 同步 !301",
+    "本 PR 依赖 [!302](https://gitcode.com/Other/Repo/merge_requests/302)",
+    "本 PR 依赖 Other/Repo!304",
+    "建议先合入 !7",
+    "本 PR 依赖 [KV PR !536](https://gitcode.com/team/repo/merge_requests/536)",
+    "KV 前置由 !536 评审",
+    "关联 [Issue #414](https://gitcode.com/team/repo/issues/414)。KV 前置由 !537 评审。",
+    "建议先合入 !538",
+    "另见 !539",
+  ].join("\n");
+  const { fetcher } = fake((path) => (path.endsWith("/pulls/7") ? { ...data(7), body } : []));
+  const [object] = await run(fetcher, [request("pr:7")]);
+  const detail = JSON.parse(object.detail);
+  assert.equal(detail.body.length, 400);
+  assert.deepEqual(detail.requiresPrs, ["536", "537", "538"]);
+});
+
 test("an Issue with the same number has separate identity and does not acquire PR fields", async () => {
   const { fetcher } = fake((path) => (path.endsWith("/issues/7") ? data("7") : []));
   const [event] = await run(fetcher, [request("issue:7")]);
