@@ -641,7 +641,7 @@ test("GitHub: signed or not taken, and what it says becomes a plain event", () =
 });
 
 /** A Feishu channel handed these cards, with a lark-cli that refuses every update: what it ran, and what it told the hub. */
-async function refusedUpdates(given: Card[]) {
+async function refusedUpdates(given: Card[], options = {}) {
   return withTempDir(async (dir) => {
     const log = join(dir, "lark-patch.log");
     const lark = join(dir, "lark-patch");
@@ -679,10 +679,22 @@ esac
         return { changed: true };
       },
     };
-    await feishu({ hub: hub as any, options: { user: "ou_me", lark }, log: () => {}, signal: stop.signal });
+    await feishu({
+      hub: hub as any,
+      options: { user: "ou_me", lark, ...options },
+      log: () => {},
+      signal: stop.signal,
+    });
     return { lines: readFileSync(log, "utf8").trim().split("\n"), calls };
   });
 }
+
+test("feishu: delivery without callbacks keeps the Hub receipt and shows where to review the original card", async () => {
+  const { lines, calls } = await refusedUpdates([{ ...base, ref: null }], { listen: false });
+  assert.doesNotMatch(lines.join("\n"), /event consume|form_action_type|"callback"/);
+  assert.match(lines.join("\n"), /Hub 卡片 #5/);
+  assert.deepEqual(calls, [["delivered", 5, base.version, "om_new"]]);
+});
 
 test("feishu: a settled card that can't be updated is sent again, once for each version", async () => {
   // Failure this guards: the bot didn't send the message being updated, so Feishu refuses and the update is dropped once the
