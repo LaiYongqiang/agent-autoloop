@@ -16,7 +16,7 @@ import {
   type Config,
   type Target,
 } from "./input.ts";
-import { platformCi, platformLinks, platformParts, platformReviews } from "./platform.ts";
+import { platformCi, platformClosure, platformLinks, platformParts, platformReviews } from "./platform.ts";
 import { references } from "./references.ts";
 import { ciReport, reviewSummary } from "./reports.ts";
 
@@ -433,17 +433,18 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
   const firstPage = target.page === 1;
   const maxFileParts = Math.min(8, Math.floor((100 - items.length - 6 - follow.length) / 2));
   const reviews = firstPage && target.kind === "pr" ? platformReviews(item, text) : null;
-  const [evidence, links, ci] = await Promise.all(
+  const [evidence, links, ci, closure] = await Promise.all(
     firstPage
       ? [
           related(target, item, read, token, config.account, text, maxFileParts),
           platformLinks(read, path, target, config, text),
           target.kind === "pr" ? platformCi(read, target, pullRevision(item).headSha, text) : null,
+          target.kind === "pr" ? platformClosure(read, path, text) : null,
         ]
-      : [[], null, null],
+      : [[], null, null, null],
   );
   const available = 100 - 1 - items.length - evidence.length - follow.length;
-  const structured = links ? platformParts(links, ci, reviews, Math.min(10, available - 1)) : [];
+  const structured = links ? platformParts(links, ci, reviews, closure, Math.min(10, available - 1)) : [];
   const object = emit("gitcode.object.observed", "GitCode 事项核实", {
     coverage: comments.coverage === "complete" ? "complete" : "partial",
     ...(firstPage ? {} : { scope: "comment-page", canonicalSubject: scanSubject(target) }),

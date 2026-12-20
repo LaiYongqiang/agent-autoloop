@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseConfig, runCollector } from "../plugins/gitcode/collector.ts";
+import { platformClosure, platformParts } from "../plugins/gitcode/platform.ts";
 import gitcodeWebhook from "../plugins/gitcode/source.ts";
 import { parseEvent } from "../protocol/validate.ts";
 
@@ -569,6 +570,174 @@ test("accountWide discovery scans /user/pulls and /user/issues without repositor
   assert.equal(events[1].subject, "gitcode:orga/repo1:pr:11");
   events.forEach(parseEvent);
   assert.equal(events[2].subject, "gc2:@account:pr:own");
+});
+
+const logs = "/repos/Team/Repo/pulls/7/operate_logs";
+const pull = { ...data(7), head: { sha: "a".repeat(40) } };
+const label = (id: number) => ({ id, action: "enterprise_label", created_at: now(), user: { id: 5, login: "other" } });
+const closureFacet = (events: Awaited<ReturnType<typeof run>>) =>
+  events
+    .filter(({ type }) => type === "gitcode.evidence.observed")
+    .map(({ detail }) => JSON.parse(detail))
+    .find(({ facet }) => facet === "closure");
+const logCalls = (calls: URL[]) => calls.filter(({ pathname }) => pathname.endsWith("/operate_logs")).length;
+
+test("a discussion resolved by someone else and the merge become closure evidence without touching the object", async () => {
+  const { fetcher, calls } = fake((path, query) => {
+    if (path === "/repos/Team/Repo/pulls/7") return pull;
+    if (path === logs) {
+      assert.equal(query.get("per_page"), "100");
+      assert.equal(query.get("page"), "1");
+      return [
+        label(1),
+        {
+          id: 2,
+          action: "discussion",
+          content: "resolved all discussions",
+          created_at: "2026-12-18T14:34:04+08:00",
+          user: { id: 1872345, login: "RyanYang51" },
+        },
+        {
+          id: 3,
+          action: "merged",
+          created_at: "2026-12-18T15:02:11+08:00",
+          user: { id: "68efbe75d3e71e35266cc152", login: "openJiuwen-bot" },
+        },
+        { id: 4, action: "commit", created_at: now(), user: { id: 5, login: "other" } },
+      ];
+    }
+    return [];
+  });
+  const events = await run(fetcher, [request("pr:7")]);
+  const closure = closureFacet(events);
+  assert.deepEqual(
+    [closure.source, closure.coverage, closure.reason, closure.returned, closure.omitted],
+    ["operate_logs", "complete", undefined, 2, 0],
+  );
+  assert.deepEqual(closure.rows, [
+    { kind: "discussion", at: "2026-12-18T14:34:04+08:00", login: "RyanYang51", id: "1872345" },
+    { kind: "merged", at: "2026-12-18T15:02:11+08:00", login: "openJiuwen-bot", id: "68efbe75d3e71e35266cc152" },
+  ]);
+  assert.equal(JSON.parse(events[0].detail).coverage, "complete");
+  assert.equal(logCalls(calls), 1);
+});
+
+test("a failed operate log read is only a failed closure facet and never fails the object", async () => {
+  const discussion = {
+    id: 7,
+    action: "discussion",
+    created_at: "2026-12-18T14:34:04+08:00",
+    user: { id: 9, login: "other" },
+  };
+  const row = { kind: "discussion", at: discussion.created_at, login: "other", id: "9" };
+  const full = [discussion, ...Array.from({ length: 99 }, (_, index) => label(index + 1))];
+  const cases: [reply: (page: string) => unknown, coverage: string, reason?: string, rows?: unknown[]][] = [
+    [() => new Response(token, { status: 403 }), "failed", "http_403"],
+    [() => ({ message: token }), "failed", "invalid_response"],
+    [() => new Response("not json"), "failed", "invalid_response"],
+    [(page) => (page === "1" ? full : []), "complete", undefined, [row]],
+    // A page that fails after rows were already read cannot say who acted last.
+    [(page) => (page === "1" ? full : new Response(null, { status: 502 })), "failed", "http_502"],
+  ];
+  for (const [reply, coverage, reason, rows = []] of cases) {
+    const { fetcher } = fake((path, query) =>
+      path === "/repos/Team/Repo/pulls/7" ? pull : path === logs ? reply(query.get("page") ?? "") : [],
+    );
+    const events = await run(fetcher, [request("pr:7")]);
+    const closure = closureFacet(events);
+    assert.deepEqual([closure.coverage, closure.reason, closure.rows], [coverage, reason, rows]);
+    assert.equal(JSON.parse(events[0].detail).coverage, "complete");
+    assert.ok(!JSON.stringify(events).includes(token));
+  }
+  // A reader that throws is contained inside the facet.
+  const thrown = await platformClosure(
+    async () => {
+      throw new Error(token);
+    },
+    logs,
+    (value, limit) => ({ text: String(value ?? "").slice(0, limit), truncated: false }),
+  );
+  assert.deepEqual(thrown, {
+    meta: { facet: "closure", source: "operate_logs", coverage: "failed", reason: "invalid_response" },
+    rows: [],
+  });
+});
+
+test("a log without discussion or merge rows is a complete empty closure facet read to the first short page", async () => {
+  const { fetcher, calls } = fake((path, query) => {
+    if (path === "/repos/Team/Repo/pulls/7") return pull;
+    if (path === logs) return Array.from({ length: query.get("page") === "1" ? 100 : 3 }, (_, index) => label(index));
+    return [];
+  });
+  const closure = closureFacet(await run(fetcher, [request("pr:7")]));
+  assert.deepEqual([closure.coverage, closure.reason, closure.rows], ["complete", undefined, []]);
+  assert.equal(logCalls(calls), 2);
+});
+
+test("a log still full at the page limit is partial and names the limit", async () => {
+  const { fetcher, calls } = fake((path, query) => {
+    if (path === "/repos/Team/Repo/pulls/7") return pull;
+    if (path === logs)
+      return Array.from({ length: 100 }, (_, index) =>
+        index === 99
+          ? { ...label(100 * Number(query.get("page"))), action: "discussion", user: { id: 9, login: "other" } }
+          : label(index),
+      );
+    return [];
+  });
+  const closure = closureFacet(await run(fetcher, [request("pr:7")]));
+  assert.deepEqual([closure.coverage, closure.reason], ["partial", "operate_log_limit"]);
+  assert.equal(closure.rows.length, 3);
+  assert.equal(logCalls(calls), 3);
+});
+
+test("closure is read only for the first page of a PR, and rows without an actor or a time are dropped", async () => {
+  const { fetcher, calls } = fake((path, query) => {
+    if (path.endsWith("/pulls/7") || path.endsWith("/issues/7")) return pull;
+    if (path === logs)
+      return [
+        { id: 1, action: "discussion", created_at: now(), user: { login: "no-id" } },
+        { id: 2, action: "discussion", user: { id: 8, login: "no-time" } },
+        { id: 3, action: "discussion", created_at: now(), user: { id: 8 } },
+        { id: 4, action: "discussion", created_at: now(), user: { id: 8, login: "x".repeat(65) } },
+        { id: 5, action: "merged", created_at: now(), user: { id: 8, login: "ok" } },
+      ];
+    return query.get("page") === "1" ? Array.from({ length: 20 }, (_, index) => ({ id: index + 1, body: "x" })) : [];
+  });
+  const pr = closureFacet(await run(fetcher, [request("pr:7")]));
+  assert.deepEqual(pr.rows, [{ kind: "merged", at: now(), login: "ok", id: "8" }]);
+  for (const subject of ["gc2:team/repo:pr:7", target("issue:7")]) {
+    calls.length = 0;
+    await run(fetcher, [{ ...request("pr:7"), subject }]);
+    assert.equal(logCalls(calls), 0, subject);
+  }
+});
+
+test("closure keeps one receipt part beside long link, check and review lists", () => {
+  const meta = { facet: "x", coverage: "complete" };
+  const rows = Array.from({ length: 200 }, (_, index) => ({ id: String(index), pad: "x".repeat(60) }));
+  // The fixture lists only need to be long; the production shapes are checked by the collector tests.
+  const shape = (value: object) => value as never;
+  const parts = platformParts(
+    shape({ meta, links: rows }),
+    shape({ meta, rows }),
+    shape({ meta, reviews: rows }),
+    shape({ meta, rows }),
+    4,
+  );
+  assert.deepEqual(
+    parts.map(({ facet }) => facet),
+    ["x", "x", "x", "x"],
+  );
+  assert.deepEqual(
+    parts.map(({ part, parts }) => [part, parts]),
+    [
+      [1, 1],
+      [1, 1],
+      [1, 1],
+      [1, 1],
+    ],
+  );
 });
 
 test("GitCode webhook verifies token or hmac-sha256 and extracts push clues", () => {

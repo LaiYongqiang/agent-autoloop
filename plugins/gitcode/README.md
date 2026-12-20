@@ -52,6 +52,8 @@ Content-Type: application/json
 
 GitCode PR 回执的 `reviews` 面从 PR 详情的 `approval_reviewers` 记录当前评审人状态。平台明确拒绝时报告 `CHANGES_REQUESTED`。只有评审和审批门禁均有可核对的通过结果且存在已通过评审时，才报告 `APPROVED`。缺少有效数据时省略结论。[PR 详情 API](https://docs.gitcode.com/docs/apis/get-api-v-5-repos-owner-repo-pulls-number/)
 
+GitCode PR 回执的 `closure` 面来自 PR 操作日志：`discussion` 行是某人把全部讨论标记解决，`merged` 行是执行合入的账号。只在 PR 首页核实时读取，每页 100 条、最多三页。末页仍满时标 `partial` 并给出 `operate_log_limit`；读取失败只让这一面标 `failed`，已读到的行不保留，事项本身的覆盖不变。缺发布者或时间的行丢弃。它是行为证据，不代表维护者身份，也不等于每条讨论的逐条解决记录。
+
 同机消费者需要保留溢出的原始证据时，可在接单程序设置 `PATROL_GITCODE_CACHE`，指向绝对私有路径。回执继续提供内联分块和内联覆盖，第一块可附 `cachePath`、原始 JSON 的 `sha256` 和缓存行数 `cached`。文件名为 `gitcode-<facet>-<sha256>.json`。消费者按同一目录和摘要独立验证；缓存写入失败时内联回执照常提交。
 
 内置 `source.ts` 可作为独立的入站 Webhook 适配器，在 Hub 的 `sources` 中给指定来源配置 `adapter: "gitcode"` 后启用。它验证 GitCode 的 Webhook 令牌或 HMAC 签名并翻译原生事件。对应来源密钥从 `secrets.env` 加载，事件交给该来源已有的规则匹配。[GitCode Webhook](https://docs.gitcode.com/en/docs/help/home/org_project/webhook/web-hook/)
@@ -69,7 +71,7 @@ GitCode PR 回执的 `reviews` 面从 PR 详情的 `approval_reviewers` 记录�
 | `gitcode.discovery.observed` | `coverage`、`reason`（如有）、`numbers`（十进制字符串；鉴权失败时没有列表） |
 | `gitcode.object.observed` | `coverage` 只描述详情和评论；Issue 含状态、类型和优先级；PR 含源、目标分支和提交、合并门槛 `mergeGate`、正式审批门槛 `approvalGate`、合并关闭关联 Issue 的开关 `closeRelatedIssuesOnMerge` 和 `currentCi`。 |
 | `gitcode.comment.observed` | 评论 ID、类型、发布者、时间和正文摘录。触发格式匹配时，`reviewSummary` 是评论作者报告的结论；白名单机器人可带 `ciReport`（信号、任务名、状态、去除查询参数的日志链接、截断/遗漏标记），`reportRevision:"unverified"`。 |
-| `gitcode.evidence.observed` | `facet` 为 `people`、`files`、`overlap`、`issue-references`、`ci-checks`、`platform-links` 或 `current-ci`。文件和重叠带采集版本；重叠另带目标提交 `targetSha`。列表按 `part`/`parts` 分块，`omitted` 是已取到但受回执大小限制无法返回的条目数，`returned` 是本轮该分块列表实际回报总数。 |
+| `gitcode.evidence.observed` | `facet` 为 `people`、`files`、`overlap`、`issue-references`、`ci-checks`、`platform-links`、`current-ci`、`reviews` 或 `closure`。文件和重叠带采集版本；重叠另带目标提交 `targetSha`。列表按 `part`/`parts` 分块，`omitted` 是已取到但受回执大小限制无法返回的条目数，`returned` 是本轮该分块列表实际回报总数。 |
 | `gitcode.request.observed` | 拒绝无效请求；不能用于更新具体对象 |
 
 所有观察的 `detail` 是包含 `version: 1`、`observedAt` 和配置账号 `account` 的 JSON 字符串；`subject` 是对象或发现范围。评论和详情按轮次成组；轮次编号在事件 `id` 中。详情及评论正文最多取 400 / 1100 个 Unicode 字符，并标记截断；不是平台原始数据归档。正文摘录会进入 Hub 事实日志，请先核准私有仓库的数据留存和 Hub 管理员访问范围。
