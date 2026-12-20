@@ -1,6 +1,6 @@
 // A filtered list can include someone else's work or stop midway; neither an unfinished page walk nor a bot comment is proof of coverage or CI.
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -243,6 +243,113 @@ test("same-run verification coalesces the same object; PR facts and comments are
   assert.equal(JSON.parse(human.detail).reportRevision, undefined);
   assert.equal(bot.subject, object.subject);
   assert.equal(bot.type, "gitcode.comment.observed");
+});
+
+test("one comment keeps one content fingerprint across rounds; run id and observation time stay out of it", async () => {
+  const comment = {
+    id: 100,
+    user: { id: 7, login: "alice" },
+    body: "first take",
+    created_at: "2026-12-19T08:00:00Z",
+    updated_at: "2026-12-19T09:00:00Z",
+    comment_type: "diff_comment",
+  };
+  const round = (runId: string, at: () => string) => {
+    const { fetcher } = fake((path, query) => {
+      if (path.endsWith("/pulls/7")) return data(7);
+      return path.endsWith("/comments") && query.get("page") === "1" ? [comment] : [];
+    });
+    return runCollector("collect", parseConfig(settings), [request("pr:7")], runId, { token, fetcher, now: at });
+  };
+  const fingerprintOf = (events: Awaited<ReturnType<typeof runCollector>>) => {
+    const [event] = events.filter(({ type }) => type === "gitcode.comment.observed");
+    return JSON.parse(event.detail).contentFingerprint;
+  };
+  const first = fingerprintOf(await round("17", now));
+  const second = fingerprintOf(await round("18", () => "2027-01-01T00:00:00.000Z"));
+  assert.equal(first, second);
+  assert.match(first, /^[0-9a-f]{64}$/);
+});
+
+test("a changed comment body yields a different content fingerprint", async () => {
+  const round = async (body: string) => {
+    const { fetcher } = fake((path, query) => {
+      if (path.endsWith("/pulls/7")) return data(7);
+      return path.endsWith("/comments") && query.get("page") === "1"
+        ? [{ id: 100, user: { id: 7, login: "alice" }, body }]
+        : [];
+    });
+    const events = await run(fetcher, [request("pr:7")]);
+    const [event] = events.filter(({ type }) => type === "gitcode.comment.observed");
+    return JSON.parse(event.detail).contentFingerprint;
+  };
+  assert.notEqual(await round("first take"), await round("revised take"));
+});
+
+test("bot comments with a CI report carry the same content fingerprint over the six content fields", async () => {
+  const body = "<table><tr><td>build</td><td>passed</td></tr></table>";
+  const { fetcher } = fake((path, query) => {
+    if (path.endsWith("/pulls/7")) return data(7);
+    return path.endsWith("/comments") && query.get("page") === "1"
+      ? [
+          {
+            id: 100,
+            user: { id: 42, login: "ci-bot" },
+            body,
+            created_at: "2026-12-19T08:00:00Z",
+            updated_at: "2026-12-19T09:00:00Z",
+          },
+        ]
+      : [];
+  });
+  const [event] = (await run(fetcher, [request("pr:7")])).filter(({ type }) => type === "gitcode.comment.observed");
+  const detail = JSON.parse(event.detail);
+  const expected = createHash("sha256")
+    .update(
+      JSON.stringify({
+        id: "100",
+        authorId: "42",
+        body,
+        createdAt: "2026-12-19T08:00:00Z",
+        updatedAt: "2026-12-19T09:00:00Z",
+        commentType: null,
+      }),
+    )
+    .digest("hex");
+  assert.equal(detail.reportRevision, "unverified");
+  assert.ok(detail.ciReport);
+  assert.equal(detail.contentFingerprint, expected);
+  assert.match(detail.contentFingerprint, /^[0-9a-f]{64}$/);
+});
+
+test("fingerprints ride along without changing event counts or the declared comment total", async () => {
+  const { fetcher } = fake((path, query) => {
+    if (path.endsWith("/issues/7")) return data("7");
+    return path.endsWith("/comments") && query.get("page") === "1"
+      ? [
+          {
+            id: 100,
+            user: { id: 42, login: "ci-bot" },
+            body: "<table><tr><td>build</td><td>passed</td></tr></table>",
+          },
+          { id: 101, user: { id: 7, login: "alice" }, body: "looks good" },
+        ]
+      : [];
+  });
+  const events = await run(fetcher, [request("issue:7")]);
+  const commentEvents = events.filter(({ type }) => type === "gitcode.comment.observed");
+  const detail = JSON.parse(events[0].detail);
+  assert.equal(detail.comments.count, 2);
+  assert.equal(detail.comments.coverage, "complete");
+  assert.equal(commentEvents.length, 2);
+  assert.deepEqual(
+    commentEvents.map(({ detail }) => JSON.parse(detail).id),
+    ["100", "101"],
+  );
+  const [bot] = commentEvents.map(({ detail }) => JSON.parse(detail));
+  assert.ok(bot.ciReport);
+  assert.ok(commentEvents.every(({ detail }) => /^[0-9a-f]{64}$/.test(JSON.parse(detail).contentFingerprint)));
+  assert.equal(events.length, 6);
 });
 
 test("review threads use replies rather than the author of the root and keep reply text private", async () => {
