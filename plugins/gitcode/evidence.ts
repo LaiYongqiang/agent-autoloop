@@ -63,6 +63,74 @@ export function readEvidenceCache(
   }
 }
 
+export function writeCommentCache(
+  payload: Record<string, unknown>,
+  cacheDir: string | undefined,
+): { bodySha256: string } | null {
+  if (!cacheDir || !isAbsolute(cacheDir)) return null;
+  const raw = JSON.stringify(payload);
+  const byteLength = Buffer.byteLength(raw);
+  if (byteLength > MAX_CACHE_BYTES) return null;
+  const bodySha256 = createHash("sha256").update(raw).digest("hex");
+  const cachePath = cacheFile(cacheDir, "comment", bodySha256);
+  if (cachePath.length > 350) return null;
+  try {
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const directory = lstatSync(cacheDir);
+    if (!directory.isDirectory() || (process.platform !== "win32" && (directory.mode & 0o077) !== 0)) return null;
+    try {
+      const existing = lstatSync(cachePath);
+      if (
+        existing.isFile() &&
+        existing.nlink === 1 &&
+        existing.size === byteLength &&
+        (process.platform === "win32" || (existing.mode & 0o077) === 0)
+      ) {
+        return { bodySha256 };
+      }
+    } catch {}
+    const temp = `${cachePath}.tmp-${randomUUID()}`;
+    try {
+      writeFileSync(temp, raw, { mode: 0o600, flag: "wx" });
+      renameSync(temp, cachePath);
+      return { bodySha256 };
+    } finally {
+      try {
+        rmSync(temp, { force: true });
+      } catch {}
+    }
+  } catch {
+    return null;
+  }
+}
+
+export function readCommentCache(
+  bodySha256: unknown,
+  cacheDir = process.env.PATROL_GITCODE_CACHE,
+): Record<string, unknown> | null {
+  if (!cacheDir || !isAbsolute(cacheDir) || typeof bodySha256 !== "string" || !/^[a-f0-9]{64}$/.test(bodySha256))
+    return null;
+  const expected = cacheFile(cacheDir, "comment", bodySha256);
+  try {
+    const file = lstatSync(expected);
+    if (
+      !file.isFile() ||
+      file.nlink !== 1 ||
+      file.size > MAX_CACHE_BYTES ||
+      (process.platform !== "win32" && (file.mode & 0o077) !== 0)
+    )
+      return null;
+    const raw = readFileSync(expected);
+    if (createHash("sha256").update(raw).digest("hex") !== bodySha256) return null;
+    const parsed = JSON.parse(raw.toString("utf8"));
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function pack<T>(items: T[], limit: number, maxParts: number) {
   const chunks: T[][] = [[]];
   let saved = 0;

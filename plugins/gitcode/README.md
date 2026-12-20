@@ -56,6 +56,10 @@ GitCode PR 回执的 `closure` 面来自 PR 操作日志：`discussion` 行是�
 
 同机消费者需要保留溢出的原始证据时，可在接单程序设置 `PATROL_GITCODE_CACHE`，指向绝对私有路径。回执继续提供内联分块和内联覆盖，第一块可附 `cachePath`、原始 JSON 的 `sha256` 和缓存行数 `cached`。文件名为 `gitcode-<facet>-<sha256>.json`。消费者按同一目录和摘要独立验证；缓存写入失败时内联回执照常提交。
 
+若接单程序设置了绝对私有目录 `GITCODE_COLLECTOR_STATE_DIR`，单对象首页核实（不带 `scanRun` 且评论完整或为 `page_limit` 截断）会按对象记录本地指纹基线；24 小时内再次核实且对象字段、评论指纹、讨论线程与补充证据完全未变化时，只发出 1 条带 `unchanged: true`、`comments.unchanged: true`、`comments.count: 0` 的 `gitcode.object.observed`，不重发评论与补充证据。带 `scanRun` 的巡检轮次始终全量发出；未配置目录、状态文件损坏或超过 24 小时均自动回退全量发出。
+
+若同时配置了 `PATROL_GITCODE_CACHE` 与 `GITCODE_COMMENT_CACHE_REF=1`，`gitcode.comment.observed` 会把正文、`reviewSummary`、`reviewTopics`、`thread` 和完整 `ciReport` 以内容寻址方式写入 `gitcode-comment-<bodySha256>.json`（`0600` 原子写、同内容跳过重写），事件本身只携带元信息、`contentFingerprint`、`ciSignal`、`bodyCached: true` 和 `bodySha256`（不携带路径）。缓存不可写时自动降级为内联完整评论。
+
 内置 `source.ts` 可作为独立的入站 Webhook 适配器，在 Hub 的 `sources` 中给指定来源配置 `adapter: "gitcode"` 后启用。它验证 GitCode 的 Webhook 令牌或 HMAC 签名并翻译原生事件。对应来源密钥从 `secrets.env` 加载，事件交给该来源已有的规则匹配。[GitCode Webhook](https://docs.gitcode.com/en/docs/help/home/org_project/webhook/web-hook/)
 
 

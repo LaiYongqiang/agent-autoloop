@@ -36,7 +36,10 @@ async function main() {
   const config = parseConfig(JSON.parse(readFileSync(configPath, "utf8")));
   const input = mode === "collect" ? readEvents(context) : [];
   const token = mode === "collect" ? credential(tokenPath) : "";
-  const events = await runCollector(mode, config, input, run, { token });
+  const stateDir = process.env.GITCODE_COLLECTOR_STATE_DIR;
+  const cacheDir = process.env.PATROL_GITCODE_CACHE;
+  const commentCacheRef = process.env.GITCODE_COMMENT_CACHE_REF === "1";
+  const events = await runCollector(mode, config, input, run, { token, stateDir, cacheDir, commentCacheRef });
   const summary = mode === "schedule" ? "已提交 GitCode 采集请求" : "已记录 GitCode 采集结果";
   console.log(`${summary}\n\n\`\`\`agent-autoloop\n${JSON.stringify({ events })}\n\`\`\``);
 }

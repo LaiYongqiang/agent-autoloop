@@ -2,12 +2,13 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseConfig, runCollector } from "../plugins/gitcode/collector.ts";
+import { readCommentCache } from "../plugins/gitcode/evidence.ts";
 import { platformClosure, platformParts } from "../plugins/gitcode/platform.ts";
 import gitcodeWebhook from "../plugins/gitcode/source.ts";
 import { parseEvent } from "../protocol/validate.ts";
@@ -890,4 +891,293 @@ test("GitCode webhook verifies token or hmac-sha256 and extracts push clues", ()
     [],
   );
   assert.throws(() => gitcodeWebhook({ headers: { "x-gitcode-token": "wrong" }, body: "{}", secret }), /signature/);
+});
+
+test("single-object verify short-circuits unchanged rounds using a private baseline and re-emits on any change or expiry", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gitcode-state-"));
+  const stateDir = join(dir, "state");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = parseConfig(settings);
+  let commentBody = "initial review";
+  let resolved = false;
+  let prUpdatedAt = "2026-12-20T08:00:00Z";
+  const makeFetcher = () =>
+    fake((path, query) => {
+      if (path === "/repos/Team/Repo/pulls/7")
+        return {
+          ...data(7),
+          updated_at: prUpdatedAt,
+          head: { sha: "a".repeat(40), ref: "feat" },
+          base: { sha: "b".repeat(40), ref: "main" },
+        };
+      if (path === "/repos/Team/Repo/pulls/7/comments" && query.get("page") === "1")
+        return [
+          {
+            id: 100,
+            user: { id: 7, login: "alice" },
+            body: commentBody,
+            comment_type: "diff_comment",
+            resolved,
+            reply: [],
+          },
+        ];
+      return [];
+    }).fetcher;
+
+  // 1. First single-object verify emits full events and persists private baseline.
+  const first = await runCollector("collect", config, [request("pr:7")], "101", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:00:00.000Z",
+    stateDir,
+  });
+  assert.ok(first.some(({ type }) => type === "gitcode.comment.observed"));
+  assert.ok(first.some(({ type }) => type === "gitcode.evidence.observed"));
+  const digest = createHash("sha256").update(target("pr:7")).digest("hex");
+  const stateFile = join(stateDir, `gitcode-state-${digest}.json`);
+  if (process.platform !== "win32") assert.equal(lstatSync(stateFile).mode & 0o077, 0);
+
+  // 2. Identical round within 24h short-circuits to 1 unchanged object event.
+  const second = await runCollector("collect", config, [request("pr:7")], "102", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:10:00.000Z",
+    stateDir,
+  });
+  assert.equal(second.length, 1);
+  assert.equal(second[0].type, "gitcode.object.observed");
+  assert.equal(second[0].id, `gitcode:102:${target("pr:7")}:result`);
+  const secondDetail = JSON.parse(second[0].detail);
+  assert.equal(secondDetail.unchanged, true);
+  assert.equal(secondDetail.coverage, "complete");
+  assert.equal(secondDetail.baselineRun, "101");
+  assert.equal(secondDetail.baselineObservedAt, "2026-12-20T09:00:00.000Z");
+  assert.equal(secondDetail.comments.unchanged, true);
+  assert.equal(secondDetail.comments.count, 0);
+  assert.equal(secondDetail.comments.totalCount, 1);
+  assert.match(secondDetail.objectFingerprint, /^[0-9a-f]{64}$/);
+  assert.doesNotThrow(() => parseEvent(second[0]));
+
+  // 3. Scheduled sweep (with scanRun) NEVER short-circuits even when baseline is fresh.
+  const sweep = await runCollector(
+    "collect",
+    config,
+    [
+      {
+        source: "gitcode-observation",
+        type: "gitcode.verify.discovered",
+        subject: target("pr:7"),
+        detail: JSON.stringify({ scanRun: "99", scheduled: true }),
+      },
+    ],
+    "103",
+    {
+      token,
+      fetcher: makeFetcher(),
+      now: () => "2026-12-20T09:12:00.000Z",
+      stateDir,
+    },
+  );
+  assert.ok(sweep.length > 1);
+  assert.equal(JSON.parse(sweep[0].detail).unchanged, undefined);
+
+  // 4. Changing thread resolved state invalidates object fingerprint -> full emit.
+  resolved = true;
+  const third = await runCollector("collect", config, [request("pr:7")], "104", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:20:00.000Z",
+    stateDir,
+  });
+  assert.ok(third.some(({ type }) => type === "gitcode.comment.observed"));
+  assert.equal(JSON.parse(third[0].detail).unchanged, undefined);
+
+  // 5. Next unchanged round uses run 104 as its baseline.
+  const fourth = await runCollector("collect", config, [request("pr:7")], "105", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:30:00.000Z",
+    stateDir,
+  });
+  assert.equal(fourth.length, 1);
+  assert.equal(JSON.parse(fourth[0].detail).baselineRun, "104");
+
+  // 6. After 24h maxAge expires, full emit refreshes the baseline.
+  const expired = await runCollector("collect", config, [request("pr:7")], "106", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-21T10:00:00.000Z",
+    stateDir,
+  });
+  assert.ok(expired.length > 1);
+  assert.equal(JSON.parse(expired[0].detail).unchanged, undefined);
+
+  // 7. Changing comment body also invalidates.
+  commentBody = "updated review";
+  prUpdatedAt = "2026-12-21T10:05:00Z";
+  const changedBody = await runCollector("collect", config, [request("pr:7")], "107", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-21T10:10:00.000Z",
+    stateDir,
+  });
+  assert.ok(changedBody.some(({ type }) => type === "gitcode.comment.observed"));
+
+  // 8. Corrupt or symlink state fails open to full emit without throwing.
+  rmSync(stateFile);
+  const decoy = join(dir, "decoy.json");
+  writeFileSync(decoy, "{}", { mode: 0o600 });
+  symlinkSync(decoy, stateFile);
+  const fallback = await runCollector("collect", config, [request("pr:7")], "108", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-21T10:20:00.000Z",
+    stateDir,
+  });
+  assert.ok(fallback.some(({ type }) => type === "gitcode.comment.observed"));
+});
+
+test("single-object verify short-circuits deterministic page_limit partial PRs and invalidates when updated_at changes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gitcode-state-pagelimit-"));
+  const stateDir = join(dir, "state");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = parseConfig(settings);
+  let updatedAt = "2026-12-20T08:00:00Z";
+  const makeFetcher = () =>
+    fake((path, query) => {
+      if (path === "/repos/Team/Repo/pulls/7")
+        return {
+          ...data(7),
+          updated_at: updatedAt,
+          head: { sha: "a".repeat(40), ref: "feat" },
+          base: { sha: "b".repeat(40), ref: "main" },
+        };
+      if (path === "/repos/Team/Repo/pulls/7/comments") {
+        const p = Number(query.get("page") ?? "1");
+        return Array.from({ length: 20 }, (_, i) => ({
+          id: p * 100 + i + 1,
+          user: { id: 7, login: "alice" },
+          body: `comment ${p}-${i}`,
+        }));
+      }
+      return [];
+    }).fetcher;
+
+  const first = await runCollector("collect", config, [request("pr:7")], "201", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:00:00.000Z",
+    stateDir,
+  });
+  const firstDetail = JSON.parse(first[0].detail);
+  assert.equal(firstDetail.coverage, "partial");
+  assert.equal(firstDetail.comments.reason, "page_limit");
+  assert.equal(first.filter(({ type }) => type === "gitcode.comment.observed").length, 80);
+
+  const second = await runCollector("collect", config, [request("pr:7")], "202", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:10:00.000Z",
+    stateDir,
+  });
+  assert.equal(second.length, 1);
+  const secondDetail = JSON.parse(second[0].detail);
+  assert.equal(secondDetail.unchanged, true);
+  assert.equal(secondDetail.coverage, "partial");
+  assert.equal(secondDetail.comments.reason, "page_limit");
+  assert.equal(secondDetail.comments.count, 0);
+  assert.equal(secondDetail.comments.totalCount, 80);
+  assert.equal(secondDetail.comments.unchanged, true);
+
+  // If a comment arrives on page 5 (beyond page_limit), PR updated_at changes -> invalidates baseline.
+  updatedAt = "2026-12-20T09:15:00Z";
+  const third = await runCollector("collect", config, [request("pr:7")], "203", {
+    token,
+    fetcher: makeFetcher(),
+    now: () => "2026-12-20T09:20:00.000Z",
+    stateDir,
+  });
+  assert.equal(third.filter(({ type }) => type === "gitcode.comment.observed").length, 80);
+  assert.equal(JSON.parse(third[0].detail).unchanged, undefined);
+});
+
+test("commentCacheRef stores comment payloads once by sha256 and emits slim comment references", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "gitcode-comment-cache-"));
+  const cacheDir = join(dir, "cache");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const config = parseConfig(settings);
+  const longTable =
+    "<table>" +
+    Array.from({ length: 40 }, (_, i) => `<tr><td>job-${i}</td><td>${i === 0 ? "FAILED" : "SUCCESS"}</td></tr>`).join(
+      "",
+    ) +
+    "</table>";
+  const makeFetcher = () =>
+    fake((path, query) => {
+      if (path === "/repos/Team/Repo/pulls/7") return data(7);
+      if (path === "/repos/Team/Repo/pulls/7/comments" && query.get("page") === "1")
+        return [
+          {
+            id: 100,
+            user: { id: 7, login: "alice" },
+            body: "Please fix lock ordering",
+            comment_type: "diff_comment",
+            resolved: false,
+            reply: [{ id: 101, user: { login: "me" }, created_at: now(), body: "done" }],
+          },
+          {
+            id: 200,
+            user: { id: 42, login: "ci-bot" },
+            body: longTable,
+            created_at: now(),
+            updated_at: now(),
+          },
+        ];
+      return [];
+    }).fetcher;
+
+  const events = await runCollector("collect", config, [request("pr:7")], "301", {
+    token,
+    fetcher: makeFetcher(),
+    now,
+    cacheDir,
+    commentCacheRef: true,
+  });
+  const commentEvents = events.filter(({ type }) => type === "gitcode.comment.observed");
+  assert.equal(commentEvents.length, 2);
+  assert.equal(
+    events.filter(
+      ({ type, detail }) => type === "gitcode.evidence.observed" && JSON.parse(detail).facet === "ci-checks",
+    ).length,
+    0,
+  );
+
+  const [human, bot] = commentEvents.map(({ detail }) => JSON.parse(detail));
+  assert.equal(human.bodyCached, true);
+  assert.equal(human.body, undefined);
+  assert.equal(human.cachePath, undefined);
+  assert.match(human.bodySha256, /^[0-9a-f]{64}$/);
+  assert.match(human.contentFingerprint, /^[0-9a-f]{64}$/);
+  const hydratedHuman = readCommentCache(human.bodySha256, cacheDir);
+  assert.equal(hydratedHuman?.body, "Please fix lock ordering");
+  assert.deepEqual(hydratedHuman?.thread, { resolved: false, replies: 1, lastByOwner: true, lastAt: now() });
+
+  assert.equal(bot.bodyCached, true);
+  assert.equal(bot.ciSignal, "report");
+  assert.equal(bot.reportRevision, "unverified");
+  assert.equal(bot.ciReport, undefined);
+  const hydratedBot = readCommentCache(bot.bodySha256, cacheDir) as { ciReport?: { checks: unknown[] } } | null;
+  assert.equal(hydratedBot?.ciReport?.checks.length, 40);
+
+  // When cacheDir is invalid (relative path), collector falls back cleanly to inline comments.
+  const fallback = await runCollector("collect", config, [request("pr:7")], "302", {
+    token,
+    fetcher: makeFetcher(),
+    now,
+    cacheDir: "relative/not-allowed",
+    commentCacheRef: true,
+  });
+  const fallbackHuman = JSON.parse(fallback.filter(({ type }) => type === "gitcode.comment.observed")[0].detail);
+  assert.equal(fallbackHuman.bodyCached, undefined);
+  assert.equal(fallbackHuman.body, "Please fix lock ordering");
 });

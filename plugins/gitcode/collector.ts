@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { author, checkAccount, owned, ownedAccount, pages, reader, type Options, type Read } from "./api.ts";
 import { changes, pullRevision } from "./changes.ts";
-import { evidenceParts, pack, type Evidence, type Text } from "./evidence.ts";
+import { evidenceParts, pack, writeCommentCache, type Evidence, type Text } from "./evidence.ts";
 import {
   ACCOUNT_SCOPE,
   actorId,
@@ -20,6 +20,7 @@ import {
 import { platformCi, platformClosure, platformLinks, platformParts, platformReviews } from "./platform.ts";
 import { references } from "./references.ts";
 import { ciReport, reviewSummary } from "./reports.ts";
+import { DEFAULT_STATE_MAX_AGE_MS, readBaselineState, writeBaselineState } from "./state.ts";
 
 export { parseConfig };
 
@@ -327,13 +328,32 @@ function splitReport(entry: object, report: NonNullable<ReturnType<typeof ciRepo
   return { ...report, checks: report.checks.slice(0, inline), overflow: report.checks.slice(inline) };
 }
 
-function discussionEvents(items: NonNullable<ReturnType<typeof comment>>[], maxParts: number, emit: Emit) {
-  const comments = items.map(({ id, entry, fingerprint, report }) => ({
-    id,
-    entry,
-    fingerprint,
-    report: report && splitReport(entry, report),
-  }));
+function discussionEvents(
+  items: NonNullable<ReturnType<typeof comment>>[],
+  maxParts: number,
+  emit: Emit,
+  cache?: { cacheDir?: string; commentCacheRef?: boolean },
+) {
+  const comments = items.map(({ id, entry, fingerprint, report }) => {
+    let cached: { bodySha256: string } | null = null;
+    if (cache?.commentCacheRef && cache.cacheDir) {
+      const payload: Record<string, unknown> = {
+        body: entry.body,
+        reviewSummary: entry.reviewSummary,
+        ...("thread" in entry ? { thread: entry.thread, reviewTopics: entry.reviewTopics } : {}),
+        ...(report ? { ciReport: report } : {}),
+      };
+      cached = writeCommentCache(payload, cache.cacheDir);
+    }
+    return {
+      id,
+      entry,
+      fingerprint,
+      rawReport: report,
+      cached,
+      report: !cached && report ? splitReport(entry, report) : undefined,
+    };
+  });
   const rows = comments.flatMap(({ id: commentId, report }) =>
     report ? report.overflow.map((check, index) => ({ ...check, commentId, index: index + report.checks.length })) : [],
   );
@@ -344,7 +364,27 @@ function discussionEvents(items: NonNullable<ReturnType<typeof comment>>[], maxP
   const counts = new Map<string, number>();
   for (const { rows: checks } of parts)
     for (const { commentId } of checks) counts.set(commentId, (counts.get(commentId) ?? 0) + 1);
-  const events = comments.map(({ id, entry, fingerprint, report }) => {
+  const events = comments.map(({ id, entry, fingerprint, rawReport, cached, report }) => {
+    if (cached) {
+      return emit(
+        "gitcode.comment.observed",
+        "GitCode 评论证据",
+        {
+          id: entry.id,
+          authorId: entry.authorId,
+          author: entry.author,
+          createdAt: entry.createdAt,
+          updatedAt: entry.updatedAt,
+          commentType: entry.commentType,
+          bodyTruncated: entry.bodyTruncated,
+          contentFingerprint: fingerprint,
+          ...(rawReport ? { reportRevision: "unverified", ciSignal: rawReport.signal } : {}),
+          bodyCached: true,
+          bodySha256: cached.bodySha256,
+        },
+        id,
+      );
+    }
     if (!report)
       return emit("gitcode.comment.observed", "GitCode 评论证据", { ...entry, contentFingerprint: fingerprint }, id);
     const { overflow, ...inline } = report;
@@ -427,8 +467,9 @@ function emitEvidence(values: Evidence[], emit: Emit) {
   );
 }
 
-async function verify(scan: Scan, read: Read, config: Config, token: string, emit: Emit) {
+async function verify(scan: Scan, read: Read, config: Config, options: Options, emit: Emit) {
   const { target } = scan;
+  const { token } = options;
   const path = `/repos/${target.repo}/${collection(target)}/${target.number}`;
   const reply = await read(path);
   if ("reason" in reply) return [failed(emit, target, reply.reason)];
@@ -472,8 +513,8 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
   );
   const available = 100 - 1 - items.length - evidence.length - follow.length;
   const structured = links ? platformParts(links, ci, reviews, closure, Math.min(10, available - 1)) : [];
-  const object = emit("gitcode.object.observed", "GitCode 事项核实", {
-    coverage: comments.coverage === "complete" ? "complete" : "partial",
+  const objectPayload = {
+    coverage: (comments.coverage === "complete" ? "complete" : "partial") as "complete" | "partial",
     ...(firstPage ? {} : { scope: "comment-page", canonicalSubject: scanSubject(target) }),
     title: text(item.title, 150).text,
     state: text(item.state, 32).text,
@@ -498,9 +539,74 @@ async function verify(scan: Scan, read: Read, config: Config, token: string, emi
       ...(firstPage ? {} : { startPage: target.page }),
       ...(nextRequest ? { nextRequest, continuationQueued: Boolean(continued) } : {}),
     },
+  };
+  const allEvidence = [...evidence, ...structured];
+  const singleObject = !scan.scanRun && firstPage;
+  const stableCoverage =
+    comments.coverage === "complete" || (comments.coverage === "partial" && comments.reason === "page_limit");
+  if (singleObject && stableCoverage && options.stateDir) {
+    const observedAt = (options.now ?? (() => new Date().toISOString()))();
+    const objectFingerprint = createHash("sha256")
+      .update(
+        JSON.stringify({
+          version: 1,
+          object: objectPayload,
+          comments: items.map(({ id, fingerprint, entry }) => ({
+            id,
+            fingerprint,
+            ...("thread" in entry ? { thread: entry.thread } : {}),
+          })),
+          evidence: allEvidence,
+        }),
+      )
+      .digest("hex");
+    const prior = readBaselineState(options.stateDir, target.subject, config.account);
+    const maxAgeMs = options.stateMaxAgeMs ?? DEFAULT_STATE_MAX_AGE_MS;
+    const nowMs = Date.parse(observedAt);
+    const priorMs = prior ? Date.parse(prior.baselineObservedAt) : Number.NaN;
+    const fresh =
+      prior !== null &&
+      Number.isFinite(nowMs) &&
+      Number.isFinite(priorMs) &&
+      nowMs >= priorMs &&
+      nowMs - priorMs <= maxAgeMs;
+    if (fresh && prior.objectFingerprint === objectFingerprint && prior.coverage === objectPayload.coverage) {
+      const revision = target.kind === "pr" ? pullRevision(item) : null;
+      return [
+        emit("gitcode.object.observed", "GitCode 事项核实（无变化）", {
+          coverage: objectPayload.coverage,
+          unchanged: true,
+          objectFingerprint,
+          baselineRun: prior.baselineRun,
+          baselineObservedAt: prior.baselineObservedAt,
+          state: objectPayload.state,
+          ...(revision ? { headSha: revision.headSha, baseSha: revision.baseSha } : {}),
+          comments: {
+            ...comments,
+            count: 0,
+            totalCount: items.length,
+            unchanged: true,
+            ...(nextRequest ? { nextRequest, continuationQueued: Boolean(continued) } : {}),
+          },
+        }),
+      ];
+    }
+    writeBaselineState(options.stateDir, {
+      version: 1,
+      subject: target.subject,
+      account: config.account,
+      objectFingerprint,
+      coverage: objectPayload.coverage,
+      baselineRun: scan.run,
+      baselineObservedAt: observedAt,
+    });
+  }
+  const object = emit("gitcode.object.observed", "GitCode 事项核实", objectPayload);
+  const discussion = discussionEvents(items, available - structured.length, emit, {
+    cacheDir: options.cacheDir,
+    commentCacheRef: options.commentCacheRef,
   });
-  const discussion = discussionEvents(items, available - structured.length, emit);
-  return [object, ...discussion, ...emitEvidence([...evidence, ...structured], emit), ...follow];
+  return [object, ...discussion, ...emitEvidence(allEvidence, emit), ...follow];
 }
 
 function failed(emit: Emit, target: Target | null, reason: string) {
@@ -552,5 +658,5 @@ export async function runCollector(
   if (error) return [failed(emit, target, error)];
   const scan = { ...input, scanRun, run };
   if (target.number === "own") return discover(scan, config, read, emit);
-  return verify(scan, read, config, options.token, emit);
+  return verify(scan, read, config, options, emit);
 }

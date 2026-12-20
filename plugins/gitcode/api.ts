@@ -6,7 +6,15 @@ const MAX_PAGES = 4;
 
 type Reply = { value: unknown } | { reason: string };
 export type Read = (path: string, query?: Record<string, string>) => Promise<Reply>;
-export type Options = { token: string; fetcher?: typeof fetch; now?: () => string };
+export type Options = {
+  token: string;
+  fetcher?: typeof fetch;
+  now?: () => string;
+  stateDir?: string;
+  stateMaxAgeMs?: number;
+  cacheDir?: string;
+  commentCacheRef?: boolean;
+};
 
 export function reader({ token, fetcher = fetch }: Options): Read {
   return async (path, query) => {
