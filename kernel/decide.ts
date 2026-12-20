@@ -345,6 +345,7 @@ function sweep(draft: Draft) {
         notify(draft, `run:${run.id}:unknown`, run.rule, words, threadOf(run));
       }
     }
+    if (draft.rules.offlineNotice === false) continue;
     const waiting = waitingOn(draft.view, worker, now);
     if (!waiting.length) continue;
     const since = now - (lastSeen ?? Date.parse(waiting[0].created_at));

@@ -52,6 +52,8 @@ export type Rules = Registered & {
   askFirst: string[];
   /** Where a card that names no channels of its own goes: a tell, the hub's own alerts, a rule without a list. */
   defaultChannels?: string[];
+  /** Whether to notify when a worker misses heartbeats while work waits on it (default true). */
+  offlineNotice?: boolean;
   rules: Rule[];
   elsewhere: Elsewhere[];
 };

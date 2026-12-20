@@ -188,6 +188,16 @@ test("a worker gone with a run in hand keeps the run, is told of once about ten 
   }
 });
 
+test("offlineNotice: false suppresses offline cards and deadlines while keeping claimed runs alive", () => {
+  const hub = new Hub();
+  hub.act("rules", { ...rules, offlineNotice: false });
+  const run = inHand(hub, 1);
+  hub.runTo(hub.now + 60 * MINUTE);
+  assert.equal(rows(hub.view, "cards").length, 0);
+  assert.equal(rows(hub.view, "due").filter((d) => d.kind === "offline").length, 0);
+  assert.equal(hub.state(run), "claimed");
+});
+
 test("a worker away a few minutes and back with the run in hand was never in doubt", () => {
   for (const away of [30 * SECOND, 4 * MINUTE, 9 * MINUTE]) {
     const hub = new Hub();

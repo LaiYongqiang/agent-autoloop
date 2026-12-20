@@ -52,12 +52,13 @@ export function deadlines(view: View, now: number) {
     const notBefore = Date.parse(delivery.not_before);
     if (notBefore > now) add("delivery", `${delivery.card_id}:${delivery.channel}`, notBefore);
   }
+  const rules = configuration(view);
   for (const worker of workers(view)) {
     const seen = view.get("seen", `worker:${worker}`);
     const waiting = waitingOn(view, worker, now);
     if (!waiting.length) continue;
     // The sweep acts strictly after each limit, hence the extra millisecond.
-    if (!offlineCard(view, worker, waiting).told) {
+    if (rules.offlineNotice !== false && !offlineCard(view, worker, waiting).told) {
       add("offline", worker, Math.max(now, Date.parse(seen?.seen_at ?? waiting[0].created_at) + OFFLINE_AFTER + 1));
     }
     if (!seen || now - Date.parse(seen.seen_at) > WORKER_FRESH) continue;

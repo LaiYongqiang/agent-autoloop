@@ -138,6 +138,7 @@ export function parseRules(json: string, now: number, timezone: string): Rules {
     ["agents", isObject, "要是一个对象"],
     ["channels", isObject, "要是一个对象", true],
     ["defaultChannels", isSomeWords, "要是通道编号的列表", true],
+    ["offlineNotice", (value) => typeof value === "boolean", "只能是 true 或 false", true],
     ["rules", Array.isArray, "要是一个列表"],
     ["elsewhere", Array.isArray, "要是一个列表", true],
   ]);
