@@ -70,7 +70,7 @@ GitCode PR 回执的 `closure` 面来自 PR 操作日志：`discussion` 行是�
 | --- | --- |
 | `gitcode.discovery.observed` | `coverage`、`reason`（如有）、`numbers`（十进制字符串；鉴权失败时没有列表） |
 | `gitcode.object.observed` | `coverage` 只描述详情和评论；Issue 含状态、类型和优先级；PR 含源、目标分支和提交、合并门槛 `mergeGate`、正式审批门槛 `approvalGate`、合并关闭关联 Issue 的开关 `closeRelatedIssuesOnMerge` 和 `currentCi`。 |
-| `gitcode.comment.observed` | 评论 ID、类型、发布者、时间和正文摘录。触发格式匹配时，`reviewSummary` 是评论作者报告的结论；白名单机器人可带 `ciReport`（信号、任务名、状态、去除查询参数的日志链接、截断/遗漏标记），`reportRevision:"unverified"`。 |
+| `gitcode.comment.observed` | 评论 ID、类型、发布者、时间和正文摘录，以及内容指纹 `contentFingerprint`。触发格式匹配时，`reviewSummary` 是评论作者报告的结论；白名单机器人可带 `ciReport`（信号、任务名、状态、去除查询参数的日志链接、截断/遗漏标记），`reportRevision:"unverified"`。 |
 | `gitcode.evidence.observed` | `facet` 为 `people`、`files`、`overlap`、`issue-references`、`ci-checks`、`platform-links`、`current-ci`、`reviews` 或 `closure`。文件和重叠带采集版本；重叠另带目标提交 `targetSha`。列表按 `part`/`parts` 分块，`omitted` 是已取到但受回执大小限制无法返回的条目数，`returned` 是本轮该分块列表实际回报总数。 |
 | `gitcode.request.observed` | 拒绝无效请求；不能用于更新具体对象 |
 
@@ -79,6 +79,7 @@ GitCode PR 回执的 `closure` 面来自 PR 操作日志：`discussion` 行是�
 - 本人列表与评论每页 20 条，每轮最多四页，以续页请求跨轮继续。文件每页请求 100 条，最多四页；遇到重复页优先使用经同 HEAD、数量、已见路径校验的结构化 diff；校验不过才保留已看到的路径并标 `partial`。compare 必须返回 `truncated:false` 才能认为该侧未截断。`complete` 只表示该证据走完声明的采集范围，不表示上游是原子快照或全站覆盖。
 - `currentCi: "observed"` 仅表示平台返回至少一条匹配 HEAD 的运行，不是通过或完整；以 `current-ci` 的覆盖和运行、任务明细为准。`people.approvalReviewers` 记录平台人员的原始 `accept` 和 `accept_status`，不是逐次审批历史；空数组不能否定历史上有人评审。
 - CI 明细先放入 `ciReport.checks`，余下的按同一轮次和 `ci-checks.rows[].commentId` 关联，以从 0 开始的 `index` 接回原顺序。`ciReport.continued` 是在证据分块中实际返回的行数，`omitted` 是受回执限制没有返回的行数，`inputTruncated` 表示原报告超出 64,000 UTF-16 单元的解析范围。旧回执无 `continued` 时按 0 处理。这些仍是历史评论，不是当前 CI。
+- 评论事件的 `contentFingerprint` 是评论内容的 SHA-256 指纹（64 位十六进制），只对六个内容字段取哈希：评论 ID、作者 ID、正文摘录、创建时间、更新时间和评论类型；JSON 序列化后进哈希，采集时间 `observedAt`、轮次编号和 `ciReport` 等展示字段不参与。同一评论多轮指纹相同；正文或这些字段变了指纹才变。指纹只提供判断依据，采集器本身不会据此跳过任何评论——每轮仍照常发出全部评论事件，条数与 `detail.comments.count` 一致，下游要自行比对指纹判断是否变化。正文摘录超过 1100 个字符时，指纹只覆盖已保存的摘录。
 - 模板每次最多发 82 个请求；PR 核实先保留详情、评论、人员、文件和重叠，CI 分块只占用 Hub 单轮 100 条里的剩余名额。Hub 合并同一排队对象；已领取后到达的另排新轮。插件不缓存、不推进游标、不推断变化、不发通知。
 - 调用方收到 `partial` 或 `failed` 时保留上次成功值及其时间，并展示本轮结果；不对空结果或缺页做删除推断。上线前先对照旧、新结果与读者，做静默基线，再单独批准切换；回退先暂停两条新规则并等在途结束，保留 Hub 记录，不双跑同一生产职责。
 

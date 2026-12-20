@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { author, checkAccount, owned, ownedAccount, pages, reader, type Options, type Read } from "./api.ts";
 import { changes, pullRevision } from "./changes.ts";
 import { evidenceParts, pack, type Evidence, type Text } from "./evidence.ts";
@@ -292,9 +293,24 @@ function comment(value: unknown, text: Text, { botIds, account }: Config) {
       ? { thread: thread(item, account, text), reviewTopics: reviewTopics(item.body, text) }
       : {}),
   };
+  // The fingerprint covers content only, so downstream consumers can tell an unchanged comment from a new one;
+  // the collector itself still emits every comment each round.
+  const fingerprint = createHash("sha256")
+    .update(
+      JSON.stringify({
+        id: entry.id,
+        authorId: entry.authorId,
+        body: entry.body,
+        createdAt: entry.createdAt,
+        updatedAt: entry.updatedAt,
+        commentType: entry.commentType,
+      }),
+    )
+    .digest("hex");
   return {
     id,
     entry: report ? { ...entry, reportRevision: "unverified" } : entry,
+    fingerprint,
     report: report ? ciReport(item.body, text) : undefined,
   };
 }
@@ -312,7 +328,12 @@ function splitReport(entry: object, report: NonNullable<ReturnType<typeof ciRepo
 }
 
 function discussionEvents(items: NonNullable<ReturnType<typeof comment>>[], maxParts: number, emit: Emit) {
-  const comments = items.map(({ id, entry, report }) => ({ id, entry, report: report && splitReport(entry, report) }));
+  const comments = items.map(({ id, entry, fingerprint, report }) => ({
+    id,
+    entry,
+    fingerprint,
+    report: report && splitReport(entry, report),
+  }));
   const rows = comments.flatMap(({ id: commentId, report }) =>
     report ? report.overflow.map((check, index) => ({ ...check, commentId, index: index + report.checks.length })) : [],
   );
@@ -323,12 +344,18 @@ function discussionEvents(items: NonNullable<ReturnType<typeof comment>>[], maxP
   const counts = new Map<string, number>();
   for (const { rows: checks } of parts)
     for (const { commentId } of checks) counts.set(commentId, (counts.get(commentId) ?? 0) + 1);
-  const events = comments.map(({ id, entry, report }) => {
-    if (!report) return emit("gitcode.comment.observed", "GitCode 评论证据", entry, id);
+  const events = comments.map(({ id, entry, fingerprint, report }) => {
+    if (!report)
+      return emit("gitcode.comment.observed", "GitCode 评论证据", { ...entry, contentFingerprint: fingerprint }, id);
     const { overflow, ...inline } = report;
     const continued = counts.get(id) ?? 0;
     const ciReport = { ...inline, continued, omitted: overflow.length - continued };
-    return emit("gitcode.comment.observed", "GitCode 评论证据", { ...entry, ciReport }, id);
+    return emit(
+      "gitcode.comment.observed",
+      "GitCode 评论证据",
+      { ...entry, ciReport, contentFingerprint: fingerprint },
+      id,
+    );
   });
   return [...events, ...emitEvidence(parts, emit)];
 }
