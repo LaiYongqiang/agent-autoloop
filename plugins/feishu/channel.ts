@@ -58,7 +58,7 @@ function explain(where: string, body: any, failure: Error | undefined, printed: 
 }
 
 /** One card, as it looks now: the options while it's open, what became of it after. */
-export function render(card: Card) {
+export function render(card: Card, listen = true) {
   const outcome = outcomeOf(card);
   // Each option is a block across the card, its words wrapping: buttons in a row, one line high, cut long options off.
   const option = (label: string, index: number) => ({
@@ -77,6 +77,10 @@ export function render(card: Card) {
       ? [{ tag: "div", text: { tag: "plain_text", content: `处理说明：${card.answer}` } }]
       : [];
   const notice = card.kind === "notice";
+  const reviewInHub = {
+    tag: "div",
+    text: { tag: "plain_text", content: `请在本机查看 Hub 卡片 #${card.id}。回复此消息不会提交决定。` },
+  };
   // Both forms submit `note`; an ask uses it as the answer, a notice records it when closing the card.
   const textForm = [
     {
@@ -124,7 +128,9 @@ export function render(card: Card) {
       elements: [
         ...(card.text ? [{ tag: "markdown", content: card.text }] : []),
         ...(card.state === "open"
-          ? [...(notice ? textForm : []), ...card.options.map(option), ...(notice ? [] : textForm)]
+          ? listen
+            ? [...(notice ? textForm : []), ...card.options.map(option), ...(notice ? [] : textForm)]
+            : [reviewInHub]
           : [...afterwards, ...noteSaid]),
       ],
     },
@@ -133,6 +139,7 @@ export function render(card: Card) {
 
 export default async function feishu({ hub, options, log, signal }: ChannelContext) {
   const program = (options.lark as string | undefined) ?? "lark-cli";
+  const receiveCallbacks = options.listen !== false;
   const lark = async (args: string[], input?: string) => {
     const ran = await new Promise<{ failure?: Error; stdout: string; stderr: string }>((resolve) => {
       const child = execFile(
@@ -188,7 +195,7 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
       }
       if (!card) continue;
       try {
-        const content = JSON.stringify(render(card));
+        const content = JSON.stringify(render(card, receiveCallbacks));
         let ref = card.ref;
         if (ref) {
           try {
@@ -285,5 +292,6 @@ export default async function feishu({ hub, options, log, signal }: ChannelConte
     }
   }
 
-  await Promise.all([deliver(), listen()]);
+  if (receiveCallbacks) await Promise.all([deliver(), listen()]);
+  else await deliver();
 }
