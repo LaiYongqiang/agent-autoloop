@@ -150,6 +150,60 @@ export async function platformCi(read: Read, target: Target, headSha: string | n
   };
 }
 
+type ClosureRow = { kind: string; at: string; login: string; id: string };
+
+const LOG_PAGE_SIZE = 100;
+const LOG_PAGE_LIMIT = 3;
+
+function closureRow(value: unknown, text: Text): ClosureRow | null {
+  const log = record(value);
+  if (log.action !== "discussion" && log.action !== "merged") return null;
+  const user = record(log.user);
+  const at = text(log.created_at, 40);
+  const login = text(user.login, 64);
+  const id = actorId(user.id);
+  // A row without an actor or a time cannot say who did what, and a cut login could name
+  // a different contributor.
+  if (!at.text || !login.text || login.truncated || !id) return null;
+  return { kind: log.action, at: at.text, login: login.text, id };
+}
+
+async function operateLogs(read: Read, path: string, text: Text) {
+  const rows: ClosureRow[] = [];
+  const seen = new Set<string>();
+  for (let page = 1; page <= LOG_PAGE_LIMIT; page += 1) {
+    const reply = await read(path, { per_page: String(LOG_PAGE_SIZE), page: String(page) });
+    // A read that stops midway cannot say who acted last, so earlier pages are not kept.
+    if ("reason" in reply) return { rows: [], coverage: "failed" as const, reason: reply.reason };
+    const value = reply.value;
+    if (!Array.isArray(value) || value.length > LOG_PAGE_SIZE)
+      return { rows: [], coverage: "failed" as const, reason: "invalid_response" };
+    for (const entry of value) {
+      const row = closureRow(entry, text);
+      if (!row) continue;
+      const key = decimal(record(entry).id) ?? JSON.stringify(row);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push(row);
+    }
+    // A short page is the end of the log; a full last page may hide more rows behind the limit.
+    if (value.length < LOG_PAGE_SIZE) return { rows, coverage: "complete" as const };
+  }
+  return { rows, coverage: "partial" as const, reason: "operate_log_limit" };
+}
+
+// Closure is behaviour evidence: who marked every discussion resolved and who merged. It is
+// only a facet of its own and never decides the object's coverage, and it cannot throw.
+export async function platformClosure(read: Read, path: string, text: Text) {
+  const meta = { facet: "closure", source: "operate_logs" };
+  try {
+    const { coverage, reason, rows } = await operateLogs(read, `${path}/operate_logs`, text);
+    return { meta: { ...meta, coverage, ...(reason ? { reason } : {}) }, rows };
+  } catch {
+    return { meta: { ...meta, coverage: "failed", reason: "invalid_response" }, rows: [] };
+  }
+}
+
 function reviewEntry(value: unknown, text: Text) {
   const item = record(value);
   const id = actorId(item.id);
@@ -218,14 +272,21 @@ export function platformParts(
   links: Awaited<ReturnType<typeof platformLinks>>,
   ci: Awaited<ReturnType<typeof platformCi>> | null,
   reviews: Awaited<ReturnType<typeof platformReviews>> | null,
+  closure: Awaited<ReturnType<typeof platformClosure>> | null,
   maxParts: number,
 ) {
-  const reserved = (ci ? 1 : 0) + (reviews ? 1 : 0);
+  // Closure and reviews each keep one part so that long link or check lists cannot crowd them out.
+  const reserved = (ci ? 1 : 0) + (reviews ? 1 : 0) + (closure ? 1 : 0);
   const linksParts = evidenceParts(links.meta, "links", links.links, Math.max(1, maxParts - reserved));
   let remaining = Math.max(0, maxParts - linksParts.length);
-  const ciParts =
-    ci && remaining > 0 ? evidenceParts(ci.meta, "rows", ci.rows, Math.max(1, remaining - (reviews ? 1 : 0))) : [];
+  const afterCi = (reviews ? 1 : 0) + (closure ? 1 : 0);
+  const ciParts = ci && remaining > 0 ? evidenceParts(ci.meta, "rows", ci.rows, Math.max(1, remaining - afterCi)) : [];
   remaining = Math.max(0, remaining - ciParts.length);
-  const reviewParts = reviews && remaining > 0 ? evidenceParts(reviews.meta, "rows", reviews.reviews, remaining) : [];
-  return [...linksParts, ...ciParts, ...reviewParts];
+  const reviewParts =
+    reviews && remaining > 0
+      ? evidenceParts(reviews.meta, "rows", reviews.reviews, Math.max(1, remaining - (closure ? 1 : 0)))
+      : [];
+  remaining = Math.max(0, remaining - reviewParts.length);
+  const closureParts = closure && remaining > 0 ? evidenceParts(closure.meta, "rows", closure.rows, remaining) : [];
+  return [...linksParts, ...ciParts, ...reviewParts, ...closureParts];
 }
