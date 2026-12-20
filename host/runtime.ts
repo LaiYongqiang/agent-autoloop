@@ -4,7 +4,6 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
-import { compactHubDatabase, type CompactOptions } from "./compact.ts";
 import { HOME, RULES_FILE } from "./home.ts";
 import { privateDirectory } from "./files.ts";
 import { ruleHistory, skippedOf, stateOf as state, viewStatements } from "./state.ts";
@@ -62,12 +61,6 @@ db.exec(CARD_HASH_INDEX);
 db.exec(`CREATE INDEX IF NOT EXISTS projection_run_history
   ON projections(collection, json_extract(data,'$.rule'), json_extract(data,'$.id'))
   WHERE collection='runs'`);
-
-export function maintain(options: CompactOptions = {}) {
-  const result = compactHubDatabase(db, options);
-  current = openView(db, format);
-  return result;
-}
 
 export const all = <T>(sql: string, params: SQLInputValue[] = []) =>
   db

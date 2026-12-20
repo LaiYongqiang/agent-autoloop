@@ -11,8 +11,6 @@ import { createHandler } from "../kernel/http.ts";
 /** Past this setTimeout fires at once. */
 const LONGEST_TIMER = 2147483647;
 const TICK_RETRY = 5_000;
-const MAINTENANCE_DELAY = 5 * 60_000;
-const MAINTENANCE_INTERVAL = 6 * 3600_000;
 
 function logStream(after: number, signal: AbortSignal, key: string) {
   let position = after;
@@ -71,7 +69,6 @@ async function adaptWebhook(source: string, headers: Headers, body: string) {
 
 export function makeHandler(commit = "dev") {
   let timer: NodeJS.Timeout | undefined;
-  let maintainTimer: NodeJS.Timeout | undefined;
   let closed = false;
   let retryAt: number | undefined;
   const waiting = new Set<{ until: number; done: () => void }>();
@@ -142,26 +139,11 @@ export function makeHandler(commit = "dev") {
     adapt: adaptWebhook,
   });
   fire();
-  const scheduleMaintain = (delay: number) => {
-    if (closed) return;
-    maintainTimer = setTimeout(() => {
-      if (closed) return;
-      try {
-        hub.maintain({ vacuum: "auto" });
-      } catch (error) {
-        console.error(error);
-      }
-      scheduleMaintain(MAINTENANCE_INTERVAL);
-    }, delay);
-    maintainTimer.unref?.();
-  };
-  scheduleMaintain(MAINTENANCE_DELAY);
   return {
     handle,
     close() {
       closed = true;
       clearTimeout(timer);
-      clearTimeout(maintainTimer);
       watcher.close();
       unlisten();
       wake();

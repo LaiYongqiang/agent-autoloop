@@ -74,8 +74,6 @@ const HELP = `Agent 自动化中台
                                     另一台电脑只接活时用
   agent-autoloop backup [目录]           备份数据库、主密钥、配置、规则和 secrets.env；不填目录就放在 ~/.agent-autoloop/backups
   agent-autoloop restore <目录> [--yes]  停掉中台后，用一次备份恢复本机数据
-  agent-autoloop compact [--days 14] [--hours 24] [--no-vacuum] [--json]
-                                    停掉中台后，清理过期历史并压缩数据库体积
   agent-autoloop update                  更新到最新发布的版本
   agent-autoloop uninstall [--yes]       卸载程序并保留数据；--yes 跳过确认
   agent-autoloop --version               版本和当前提交
@@ -122,15 +120,6 @@ const RESTORE_USAGE = `用法：agent-autoloop restore <目录> [--yes]
 
 恢复会替换本机的数据库、主密钥、配置、规则和 secrets.env；先停掉中台，--yes 跳过确认。`;
 
-const COMPACT_USAGE = `用法：agent-autoloop compact [--days 14] [--hours 24] [--no-vacuum] [--json]
-
-清理过期历史并压缩数据库体积（需先停掉中台），保留未结卡片、活跃轮次、暂停跳过事件与近窗口流水。`;
-
-const COMPACT_DAYS_ERROR = "保留天数必须是非负数字（例如 --days 14）";
-const COMPACT_HOURS_ERROR = "观察保留小时数必须是非负数字（例如 --hours 24）";
-
-const COMPACT_FLAGS = ["days", "hours", "no-vacuum", "json"];
-
 /** What each command reads besides its own words, and how to use it. */
 const TAKES: Record<string, { flags: string[]; usage: string }> = {
   add: { flags: [], usage: "用法：agent-autoloop add <git 地址>" },
@@ -143,7 +132,6 @@ rules.json 里这个定时任务要写 cwd；你答了，中台叫醒它的 Agen
   },
   backup: { flags: [], usage: "用法：agent-autoloop backup [目录]" },
   check: { flags: [], usage: "用法：agent-autoloop check [文件]" },
-  compact: { flags: COMPACT_FLAGS, usage: COMPACT_USAGE },
   conformance: { flags: ["config"], usage: "用法：agent-autoloop conformance <测试中台地址> --config <测试凭据文件>" },
   doctor: { flags: [], usage: "用法：agent-autoloop doctor" },
   emit: {
@@ -743,36 +731,6 @@ async function backupCommand(args: string[]) {
   console.log(`备份好了：${target}\n  ${files.join("、")}\n里面有密钥，把它放到安全的地方；恢复要中台停下来。`);
 }
 
-async function compactCommand(args: string[]) {
-  const { named } = flags(args);
-  const parseNonNeg = (value: string | true | undefined, message: string) => {
-    if (value === undefined) return undefined;
-    if (value === true) return fail(message);
-    const parsed = Number(value);
-    if (!Number.isFinite(parsed) || parsed < 0) return fail(message);
-    return parsed;
-  };
-  const retainDays = parseNonNeg(named.days, COMPACT_DAYS_ERROR);
-  const observationHours = parseNonNeg(named.hours, COMPACT_HOURS_ERROR);
-  const { compactHome } = await import("../host/compact.ts");
-  const result = compactHome(HOME, {
-    retainDays,
-    observationHours,
-    vacuum: named["no-vacuum"] === undefined,
-  });
-  if (named.json !== undefined) {
-    console.log(JSON.stringify(result, null, 2));
-    return;
-  }
-  const mb = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  console.log(
-    `压缩完成：${result.database}\n` +
-      `  体积：${mb(result.beforeBytes)} -> ${mb(result.afterBytes)}\n` +
-      `  清理：facts -${result.deletedFacts}，events -${result.deletedEvents}，runs -${result.deletedRuns}，cards -${result.deletedCards}\n` +
-      `  保留：facts ${result.keptFacts}，events ${result.keptEvents}，runs ${result.keptRuns}；integrity=${result.integrity}`,
-  );
-}
-
 async function restoreCommand(args: string[]) {
   const { named, rest } = flags(args);
   if (!rest[0]) return fail(RESTORE_USAGE);
@@ -974,7 +932,6 @@ const commands: Record<string, () => unknown> = {
   ask: () => ask(args),
   stop: () => stop(args),
   backup: () => backupCommand(args),
-  compact: () => compactCommand(args),
   restore: () => restoreCommand(args),
   update,
   uninstall: async () => {
