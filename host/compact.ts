@@ -115,8 +115,7 @@ export function compactHubDatabase(db: DatabaseSync, options: CompactOptions = {
   try {
     dropScratch(db);
     const meta = db.prepare("SELECT seq, next, format FROM projection_meta WHERE id = 1").get() as
-      | { seq: number; next: string; format: string }
-      | undefined;
+      { seq: number; next: string; format: string } | undefined;
     const maxFactSeq = scalar(db, "SELECT COALESCE(MAX(seq), 0) AS n FROM facts");
     const totalFacts = scalar(db, "SELECT COUNT(*) AS n FROM facts");
 
@@ -439,7 +438,8 @@ export function compactHubDatabase(db: DatabaseSync, options: CompactOptions = {
 
     // 8. Consolidate facts <= cutoffSeq into one self-contained checkpoint fact so `rebuild()` & `why()` stay lossless.
     if (cutoffSeq !== null) {
-      const cutoffRow = db.prepare("SELECT fact FROM facts WHERE seq = ?").get(cutoffSeq) as { fact: string } | undefined;
+      const cutoffRow = db.prepare("SELECT fact FROM facts WHERE seq = ?").get(cutoffSeq) as
+        { fact: string } | undefined;
       const cutoffAt = cutoffRow ? Number((JSON.parse(cutoffRow.fact) as Fact).at) : cutoffFactMs;
 
       db.prepare(
@@ -485,9 +485,9 @@ export function compactHubDatabase(db: DatabaseSync, options: CompactOptions = {
       }
 
       db.prepare("DELETE FROM projection_refs WHERE seq <= ?").run(cutoffSeq);
-      db.prepare("INSERT OR IGNORE INTO projection_refs(collection, key, seq) SELECT collection, key, ? FROM _compact_pre_refs").run(
-        cutoffSeq,
-      );
+      db.prepare(
+        "INSERT OR IGNORE INTO projection_refs(collection, key, seq) SELECT collection, key, ? FROM _compact_pre_refs",
+      ).run(cutoffSeq);
 
       deletedFacts = db
         .prepare("DELETE FROM facts WHERE seq <= ? AND seq NOT IN (SELECT seq FROM _compact_keep_rule_seqs)")

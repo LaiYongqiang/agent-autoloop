@@ -112,7 +112,11 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
   hub.ingest("app", { id: "fb-skipped", type: "feedback.new", subject: "skipped-old" }, tOld + 21_000);
 
   // 4. Held claimed run (> 14d ago) using older rules_version — must survive along with config snapshot
-  const heldAck = hub.ingest("gitcode-request", { id: "req-held", type: "gitcode.verify.requested", subject: "pr-held" }, tOld + 30_000);
+  const heldAck = hub.ingest(
+    "gitcode-request",
+    { id: "req-held", type: "gitcode.verify.requested", subject: "pr-held" },
+    tOld + 30_000,
+  );
   const heldJob = hub.claimNext("w1", "c-held", tOld + 31_000)!;
   assert.equal(heldAck.routed[0], "核实GitCode");
 
@@ -144,7 +148,11 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
   }
 
   // 6. Mid-age sent=1 collector request (4d ago: inside 14d, outside 24h) — eventOutcome must stay intact
-  const sentReqAck = hub.ingest("gitcode-request", { id: "req-mid", type: "gitcode.verify.requested", subject: "pr-mid" }, tMidObs);
+  const sentReqAck = hub.ingest(
+    "gitcode-request",
+    { id: "req-mid", type: "gitcode.verify.requested", subject: "pr-mid" },
+    tMidObs,
+  );
   const midJob = hub.claimNext("w1", "c-mid", tMidObs + 1_000)!;
   hub.finish(
     midJob.run,
@@ -192,9 +200,18 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
   }
 
   const stateBefore = hub.stateOf(NOW);
-  const metaBefore = hub.one<{ seq: number; next: string; format: string }>("SELECT seq, next, format FROM projection_meta WHERE id=1")!;
+  const metaBefore = hub.one<{ seq: number; next: string; format: string }>(
+    "SELECT seq, next, format FROM projection_meta WHERE id=1",
+  )!;
 
-  const result = hub.maintain({ retainDays: 14, observationHours: 24, keepLatestRuns: 40, keepLatestCards: 40, now: NOW, vacuum: true });
+  const result = hub.maintain({
+    retainDays: 14,
+    observationHours: 24,
+    keepLatestRuns: 40,
+    keepLatestCards: 40,
+    now: NOW,
+    vacuum: true,
+  });
 
   assert.ok(result.cutoffSeq !== null && result.cutoffSeq > 0);
   assert.ok(result.deletedFacts > 50, `expected deletedFacts > 50, got ${result.deletedFacts}`);
@@ -202,7 +219,9 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
   assert.equal(result.vacuumed, true);
 
   // Meta cursor & counters stay exact.
-  const metaAfter = hub.one<{ seq: number; next: string; format: string }>("SELECT seq, next, format FROM projection_meta WHERE id=1")!;
+  const metaAfter = hub.one<{ seq: number; next: string; format: string }>(
+    "SELECT seq, next, format FROM projection_meta WHERE id=1",
+  )!;
   assert.equal(metaAfter.seq, metaBefore.seq);
   assert.equal(metaAfter.next, metaBefore.next);
   assert.equal(metaAfter.format, metaBefore.format);
@@ -216,7 +235,10 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
 
   // Open card & held claimed run remain operable after compaction.
   assert.equal(hub.answer(openCard.id, { choice: 0, by: "me" }, NOW + 1_000).changed, true);
-  assert.equal(hub.finish(heldJob.run, heldJob.token, { outcome: "done", summary: "held finished" }, NOW + 2_000).rejected.length, 0);
+  assert.equal(
+    hub.finish(heldJob.run, heldJob.token, { outcome: "done", summary: "held finished" }, NOW + 2_000).rejected.length,
+    0,
+  );
 
   // `sent=1` collector request outcome stays queryable with emitted events intact.
   const outcome = eventOutcome(hub.getView(), "gitcode-request", sentReqAck.event);
@@ -253,10 +275,24 @@ test("compactHubDatabase shrinks old facts/observations while preserving open ca
   assert.equal(afterRebuild.pauses.length, beforeRebuild.pauses.length);
 
   // Closing the old open card, finishing the held run, and unpausing releases their pinned old events on the next cycle.
-  const second = hub.maintain({ retainDays: 14, observationHours: 24, keepLatestRuns: 40, keepLatestCards: 40, now: NOW + 7_000, vacuum: false });
+  const second = hub.maintain({
+    retainDays: 14,
+    observationHours: 24,
+    keepLatestRuns: 40,
+    keepLatestCards: 40,
+    now: NOW + 7_000,
+    vacuum: false,
+  });
   assert.ok(second.deletedEvents >= 2);
   // Immediately running a third compaction makes zero changes.
-  const third = hub.maintain({ retainDays: 14, observationHours: 24, keepLatestRuns: 40, keepLatestCards: 40, now: NOW + 7_000, vacuum: false });
+  const third = hub.maintain({
+    retainDays: 14,
+    observationHours: 24,
+    keepLatestRuns: 40,
+    keepLatestCards: 40,
+    now: NOW + 7_000,
+    vacuum: false,
+  });
   assert.equal(third.deletedFacts, 0);
   assert.equal(third.deletedEvents, 0);
 });
@@ -291,7 +327,13 @@ test("compactHome compacts a stopped home directory with card_hash index and ref
   // CLI rejects invalid negative flags.
   const bad = spawnSync(
     process.execPath,
-    ["--disable-warning=ExperimentalWarning", path.join(import.meta.dirname, "../bin/agent-autoloop.ts"), "compact", "--days", "-1"],
+    [
+      "--disable-warning=ExperimentalWarning",
+      path.join(import.meta.dirname, "../bin/agent-autoloop.ts"),
+      "compact",
+      "--days",
+      "-1",
+    ],
     { env: { ...process.env, AGENT_AUTOLOOP_HOME: tempHome }, encoding: "utf8" },
   );
   assert.notEqual(bad.status, 0);

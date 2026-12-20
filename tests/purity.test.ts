@@ -86,7 +86,8 @@ test("only evolve writes projections and only commit appends the log", () => {
   for (const file of production) {
     const text = readFileSync(join(root, file), "utf8");
     const compactor = file === "host/compact.ts";
-    if (file !== "kernel/evolve.ts" && !compactor) assert.ok(!/\b(INSERT INTO|UPDATE|DELETE FROM) projections/.test(text), file);
+    if (file !== "kernel/evolve.ts" && !compactor)
+      assert.ok(!/\b(INSERT INTO|UPDATE|DELETE FROM) projections/.test(text), file);
     if (file !== "kernel/store.ts" && !compactor) assert.ok(!/\bINSERT INTO facts/.test(text), file);
     if (!compactor) assert.ok(!/\b(UPDATE|DELETE FROM) facts/.test(text), file);
   }
